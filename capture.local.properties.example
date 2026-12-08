@@ -1,0 +1,4 @@
+# Optional overrides for this workstation. Leave unset for a local-only build.
+CLOUD_SHARE=
+RING_ADDRESS=
+POLAR_ADDRESS=

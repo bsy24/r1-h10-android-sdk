@@ -3,41 +3,59 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#173b34">
-  <title>Capsule 设备管理</title>
+  <title>Capsule 设备管理 · 电脑版</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <main>
-  <header><div class="brand">场记 <span>/ CAPSULE</span></div><span id="connection" class="badge">未连接</span></header>
-  <section class="intro"><p class="eyebrow">随身采集 · 设备管理</p><h1>准备好，再出发。</h1><p>连接 Capsule，检查电量，并设置下一次使用的胸带和戒指。</p></section>
+  <header>
+    <div class="brand">场记 <span>/ CAPSULE</span></div>
+    <div class="header-right">
+      <a class="mode-link" href="mobile.html">手机专版</a>
+      <span id="connection" class="badge">未连接</span>
+    </div>
+  </header>
+  <section class="intro"><p class="eyebrow">随身采集 · 电脑管理台</p><h1>准备好，再出发。</h1><p>通过蓝牙或 USB 连接 Capsule，查看电量与预计续航，并设置下一次使用的 Polar 胸带和 R1 戒指编号。</p></section>
   <section class="panel connect-panel">
-    <div><h2 id="device-name">连接你的 Capsule</h2><p id="compatibility">Windows / 安卓 Chrome 支持蓝牙连接；PC 也可通过 USB 连接。</p></div>
+    <div><h2 id="device-name">连接你的 Capsule</h2><p id="compatibility">Windows / macOS Chrome / Edge 支持蓝牙和 USB 连接；手机请切换至手机专版。</p></div>
     <div class="actions"><button id="connect-ble" class="primary">蓝牙连接</button><button id="connect-usb">USB 连接</button><button id="disconnect" hidden>断开</button></div>
   </section>
   <div id="message" role="status" aria-live="polite">尚未读取设备。这里显示的内容以 M5 实际返回为准。</div>
   <section class="metrics" aria-label="设备状态">
-    <article class="panel"><p class="eyebrow">电池</p><div class="metric" id="battery">—</div><p id="voltage">连接后读取电压</p><small>百分比为电压估算，充电时可能偏高。</small></article>
-    <article class="panel"><p class="eyebrow">存储卡</p><div class="metric small" id="storage">—</div><p>用于保存后续采集数据</p></article>
-    <article class="panel"><p class="eyebrow">设备状态</p><div class="metric small" id="capture-state">—</div><p id="firmware">固件版本尚未读取</p></article>
+    <article class="panel" id="battery-card">
+      <div class="card-head"><p class="eyebrow">电池与续航</p><span id="battery-badge" class="battery-badge unknown">未读取</span></div>
+      <div class="metric" id="battery">—</div>
+      <div class="battery-track" aria-hidden="true"><div id="battery-bar" class="battery-fill unknown"></div></div>
+      <p id="battery-runtime" class="runtime-line">连接后估算可录时长</p>
+      <p id="voltage">连接后读取电压</p>
+      <small id="battery-advice">按 250 mAh / 125 mA 估算可连续采集时长，充电时读数可能偏高。</small>
+      <div class="card-actions"><button id="check-battery" type="button" disabled>刷新电量</button></div>
+    </article>
+    <article class="panel"><p class="eyebrow">存储卡</p><div class="metric small" id="storage">—</div><p>用于保存五路原始数据与对时锚点</p></article>
+    <article class="panel"><p class="eyebrow">设备状态</p><div class="metric small" id="capture-state">—</div><p id="firmware">固件版本尚未读取</p><p id="capture-detail" class="capture-detail" hidden></p></article>
   </section>
   <section class="panel">
-    <div class="section-heading"><div><h2>默认连接设备</h2><p>配置保存在 M5 中，断电后保留。连接传感器与开始采集由 M5 按钮控制。</p></div><button id="reload" disabled>重新读取</button></div>
+    <div class="section-heading"><div><h2>默认连接设备</h2><p>配置保存在 M5 中，断电后保留。连接传感器与 5 次短按采集由 M5 按钮控制。</p></div><button id="reload" disabled>重新读取</button></div>
     <form id="config-form">
       <div class="device-grid">
         <fieldset disabled id="polar-fields"><legend><span class="dot polar"></span>Polar H10 <small id="polar-state">未读取</small></legend>
-          <label for="polar-id">Polar 设备编号</label><input id="polar-id" maxlength="8" placeholder="例如 1234ABCD" autocapitalize="characters" spellcheck="false">
-          <p class="hint">填写胸带的 8 位设备编号。留空可清除默认设置。</p>
+          <div class="label-row"><label for="polar-id">Polar 设备编号</label><button id="pick-polar" class="mini-btn" type="button" disabled>蓝牙点选</button></div>
+          <input id="polar-id" maxlength="8" placeholder="例如 1234ABCD" autocapitalize="characters" spellcheck="false">
+          <p class="hint">填写胸带的 8 位十六进制编号，或点「蓝牙点选」自动提取。留空可清除默认设置。</p>
         </fieldset>
         <fieldset disabled id="ring-fields"><legend><span class="dot ring"></span>R1 戒指 <small id="ring-state">未读取</small></legend>
-          <label for="ring-id">戒指设备编号</label><input id="ring-id" maxlength="32" placeholder="填写戒指的短编号" spellcheck="false">
-          <p class="hint">保留编号的大小写。留空可清除默认设置。</p>
+          <div class="label-row"><label for="ring-id">戒指设备编号</label><button id="pick-ring" class="mini-btn" type="button" disabled>蓝牙点选</button></div>
+          <input id="ring-id" maxlength="32" placeholder="填写戒指的短编号" spellcheck="false">
+          <p class="hint">对应广播名 RR_&lt;短编号&gt;，保留大小写。留空可清除默认设置。</p>
         </fieldset>
       </div>
       <p id="lock-notice" class="hint" role="status" hidden>采集进行中，设备编号已锁定。结束并保存数据后可修改。</p>
       <div class="form-footer"><span id="revision">尚未读取配置</span><button id="save" type="submit" class="primary" disabled>保存到 M5</button></div>
     </form>
   </section>
-  <footer><span>管理版固件 · 尚未启用运动采集</span><button id="identify" disabled>让 M5 响一声</button></footer>
+  <footer><span id="firmware-mode">Capsule 设备管理台 · PC / 手机通用</span><button id="identify" disabled>让 M5 响一声</button></footer>
 </main>
 <script type="module" src="app.js"></script>
 </body></html>

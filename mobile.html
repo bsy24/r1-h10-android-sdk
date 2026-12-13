@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#173b34">
+  <meta name="mobile-web-app-capable" content="yes">
+  <title>Capsule 手机管理台</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body class="mobile-mode">
+<main>
+  <header>
+    <div class="brand">场记 <span>/ 手机版</span></div>
+    <div class="header-right">
+      <a class="mode-link" href="index.html">电脑版</a>
+      <span id="connection" class="badge">未连接</span>
+    </div>
+  </header>
+
+  <section class="panel connect-panel mobile-hero">
+    <div>
+      <p class="eyebrow">ANDROID CHROME · 蓝牙直连</p>
+      <h2 id="device-name">连接你的 Capsule</h2>
+      <p id="compatibility">请使用安卓 Chrome 通过 HTTPS 或 localhost 打开，直接蓝牙管理 M5（可添加到手机桌面）。</p>
+    </div>
+    <div class="actions mobile-actions">
+      <button id="connect-ble" class="primary full-btn">蓝牙连接 M5</button>
+      <button id="disconnect" class="full-btn" hidden>断开连接</button>
+    </div>
+  </section>
+
+  <div id="message" role="status" aria-live="polite">点击上方按钮通过蓝牙连接 M5，查看电量并设置 Polar / 戒指编号。</div>
+
+  <section class="panel" id="battery-card" aria-label="电量与续航">
+    <div class="card-head">
+      <p class="eyebrow">M5 电量与预计续航</p>
+      <span id="battery-badge" class="battery-badge unknown">未读取</span>
+    </div>
+    <div class="battery-hero-row">
+      <div class="metric" id="battery">—</div>
+      <button id="check-battery" type="button" disabled>查电量</button>
+    </div>
+    <div class="battery-track" aria-hidden="true"><div id="battery-bar" class="battery-fill unknown"></div></div>
+    <p id="battery-runtime" class="runtime-line">连接后估算可录时长</p>
+    <p id="voltage">连接后读取电压</p>
+    <small id="battery-advice">按 250 mAh / 125 mA 参考估算，充电时电压偏高；低于 3.40 V 采集中会自动安全保存。</small>
+  </section>
+
+  <section class="mobile-mini-grid" aria-label="设备状态">
+    <article class="panel"><p class="eyebrow">存储卡</p><div class="metric small" id="storage">—</div></article>
+    <article class="panel"><p class="eyebrow">状态</p><div class="metric small" id="capture-state">—</div><small id="firmware">未读取</small></article>
+  </section>
+  <p id="capture-detail" class="panel capture-detail" hidden></p>
+
+  <section class="panel">
+    <div class="section-heading">
+      <div><h2>指定 Polar 与戒指编号</h2><p>保存后写入 M5 断电不丢，运动时无需带手机。</p></div>
+      <button id="reload" type="button" disabled>重读</button>
+    </div>
+    <form id="config-form">
+      <div class="device-grid">
+        <fieldset disabled id="polar-fields"><legend><span class="dot polar"></span>Polar H10 <small id="polar-state">未读取</small></legend>
+          <div class="label-row"><label for="polar-id">8 位设备编号</label><button id="pick-polar" class="mini-btn" type="button" disabled>蓝牙点选</button></div>
+          <input id="polar-id" maxlength="8" placeholder="例如 1234ABCD" autocapitalize="characters" spellcheck="false">
+          <p class="hint">可点「蓝牙点选」从附近 Polar H10 自动提取，留空则清除。</p>
+        </fieldset>
+        <fieldset disabled id="ring-fields"><legend><span class="dot ring"></span>R1 戒指 <small id="ring-state">未读取</small></legend>
+          <div class="label-row"><label for="ring-id">戒指短编号</label><button id="pick-ring" class="mini-btn" type="button" disabled>蓝牙点选</button></div>
+          <input id="ring-id" maxlength="32" placeholder="填写 RR_ 后的短编号" spellcheck="false">
+          <p class="hint">区分大小写，可点「蓝牙点选」自动识别 RR_ 设备。</p>
+        </fieldset>
+      </div>
+      <p id="lock-notice" class="hint" role="status" hidden>采集进行中，设备编号已锁定。结束并保存数据后可修改。</p>
+      <div class="form-footer mobile-footer">
+        <span id="revision">尚未读取配置</span>
+        <button id="save" type="submit" class="primary full-btn" disabled>保存到 M5</button>
+      </div>
+    </form>
+  </section>
+
+  <details class="panel guide-card">
+    <summary>M5 五次短按开机键（WAKE）速查</summary>
+    <ol class="step-list">
+      <li><strong>第 1 下（配对）</strong>：未连蓝牙前<strong>红光快闪</strong> → 配对成功<strong>黄光常亮 + 上升双音</strong></li>
+      <li><strong>第 2 下（开始校准1）</strong>：<strong>黄光闪烁 + 1 声长音（滴——）</strong>，贴稳三者共同抖动</li>
+      <li><strong>第 3 下（结束校准1）</strong>：通过切<strong>蓝光常亮 + Do-Mi-Sol 三连音</strong>，正式采集</li>
+      <li><strong>第 4 下（开始校准2）</strong>：<strong>蓝光闪烁 + 2 声高音（滴-滴——）</strong>，贴稳三者做结束抖动</li>
+      <li><strong>第 5 下（结束并保存）</strong>：<strong>红光快闪</strong>写卡 → 完毕<strong>红光常亮 + 高音收尾双音</strong></li>
+    </ol>
+    <p class="hint">校准1失败且蓝牙仍连着会回黄光常亮（重按 2/3 下）；校准2失败且蓝牙仍连着会回蓝光常亮（重按 4/5 下）；第 4 下后 1 分钟未按第 5 下自动视作误触静默回蓝光常亮；全程未连蓝牙一律红光；长按开机键 ≥ 1.8 秒可安全中止。</p>
+  </details>
+
+  <footer><span id="firmware-mode">Capsule 手机管理台</span><button id="identify" type="button" disabled>让 M5 响一声</button></footer>
+</main>
+<script type="module" src="app.js"></script>
+</body></html>

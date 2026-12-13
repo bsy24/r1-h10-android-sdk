@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID } from '../protocol.js';
+import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID, estimateBattery, extractSensorId, captureErrorMessage } from '../protocol.js';
 import { BleTransport, SerialTransport } from '../transport.js';
 
 const fixture = () => ({ revision: 3, polar_id: 'abcd1234', ring_id: 'R1-a001' });
@@ -72,6 +72,21 @@ test('BLE write failure invalidates connection instead of continuing a partial r
   await assert.rejects(transport.exchange(encodeRequest(1, 'status.get'), 1), /radio lost/);
   assert.equal(closed, true); assert.equal(transport.closed, true);
 });
+test('BLE readValue retries transient GATT errors while still connected', async () => {
+  const transport = new BleTransport();
+  transport.closed = false;
+  transport.device = { gatt: { connected: true, disconnect() {} } };
+  transport.command = { async writeValueWithResponse() {} };
+  let attempts = 0;
+  transport.response = { async readValue() {
+    if (++attempts <= 2) throw new Error('GATT operation failed for unknown reason.');
+    return new DataView(new TextEncoder().encode(JSON.stringify({ v: 1, id: 9, ok: true, result: { ok: 1 } })).buffer);
+  } };
+  const reply = await transport.exchange(encodeRequest(9, 'status.get'), 9);
+  assert.equal(reply.id, 9);
+  assert.equal(attempts, 3);
+  assert.equal(transport.closed, false);
+});
 test('USB pending response is established before a fast reply arrives', async () => {
   const transport = new SerialTransport(); transport.closed = false;
   transport.writer = { async write() { transport.pending.resolve({ v: 1, id: 8, ok: true, result: {} }); } };
@@ -98,4 +113,39 @@ test('all capture phases and unknown states lock editing, only explicit idle unl
   assert.equal(configurationLocked({ state: 'idle' }), true);
   assert.equal(configurationLocked(null), true);
   assert.throws(() => parseResponse('{"v":1,"id":5,"ok":false,"error":"capture_busy"}', 5), /不能修改编号/);
+});
+
+test('estimates battery runtime from firmware or voltage fallback and flags 100-min readiness', () => {
+  const full = estimateBattery({ millivolts: 4180, percent: 98, runtime_min: 118, level: 'ok' });
+  assert.equal(full.valid, true);
+  assert.equal(full.runtimeMin, 118);
+  assert.equal(full.enoughForSession, true);
+  assert.equal(full.level, 'ok');
+
+  const mid = estimateBattery({ millivolts: 3918, percent: 62 });
+  assert.equal(mid.runtimeMin, 74);
+  assert.equal(mid.level, 'ok');
+  assert.equal(mid.enoughForSession, false);
+
+  const low = estimateBattery({ millivolts: 3600, percent: 10 });
+  assert.equal(low.level, 'low');
+  assert.equal(low.enoughForSession, false);
+
+  const crit = estimateBattery({ millivolts: 3420, percent: 3, runtime_min: 4, level: 'critical' });
+  assert.equal(crit.level, 'critical');
+  assert.match(crit.label, /极低电/);
+
+  const unknown = estimateBattery({ millivolts: null, percent: null });
+  assert.equal(unknown.valid, false);
+  assert.equal(unknown.level, 'unknown');
+});
+
+test('extracts Polar H10 and RR_ ring IDs from BLE advertisement names', () => {
+  assert.equal(extractSensorId('polar', 'Polar H10 ab12cd34'), 'AB12CD34');
+  assert.equal(extractSensorId('polar', 'Polar H10 123'), null);
+  assert.equal(extractSensorId('ring', 'RR_S01a'), 'S01a');
+  assert.equal(extractSensorId('ring', 'RR_'), null);
+  assert.equal(extractSensorId('ring', 'OtherDevice'), null);
+  assert.match(captureErrorMessage('low_battery'), /3\.40 V/);
+  assert.match(captureErrorMessage('battery_critical'), /极低/);
 });

@@ -1,5 +1,18 @@
-import { UUID, parseResponse, LineDecoder } from './protocol.js';
+import { UUID, parseResponse, LineDecoder, extractSensorId } from './protocol.js';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+export async function pickNearbySensorId(role) {
+  if (!globalThis.isSecureContext) throw new Error('蓝牙点选需要 HTTPS 或 localhost 安全页面。');
+  if (!navigator.bluetooth) throw new Error('当前浏览器不支持 Web Bluetooth，请手动输入设备编号。');
+  const filters = role === 'polar' ? [{ namePrefix: 'Polar H10' }] : [{ namePrefix: 'RR_' }];
+  const device = await navigator.bluetooth.requestDevice({ filters });
+  const name = device?.name || '';
+  const id = extractSensorId(role, name);
+  if (!id) throw new Error(role === 'polar'
+    ? `所选设备名称「${name || '未知'}」不含 8 位 Polar H10 编号。`
+    : `所选设备名称「${name || '未知'}」不符合 RR_<编号> 格式。`);
+  return { id, name };
+}
 
 export class BleTransport {
   constructor(onDisconnect = () => {}) { this.onDisconnect = onDisconnect; }
@@ -26,11 +39,22 @@ export class BleTransport {
       // MTU 23 works too: never assume Android/Windows negotiated a larger MTU.
       for (let offset = 0; offset < bytes.length; offset += 20)
         await this.command.writeValueWithResponse(bytes.slice(offset, offset + 20));
+      // Give the ESP32 loop a brief slice to populate the response before first Read Blob.
+      await delay(35);
       const deadline = Date.now() + 12000;
+      let readErrors = 0;
       while (!this.closed && Date.now() < deadline) {
-        const value = await this.response.readValue();
-        const message = parseResponse(new TextDecoder().decode(value), id);
-        if (message) return message;
+        try {
+          const value = await this.response.readValue();
+          readErrors = 0;
+          const message = parseResponse(new TextDecoder().decode(value), id);
+          if (message) return message;
+        } catch (readError) {
+          const stillConnected = this.device?.gatt ? this.device.gatt.connected : true;
+          if (!stillConnected || ++readErrors > 3) throw readError;
+          await delay(120);
+          continue;
+        }
         await delay(100);
       }
       throw new Error('M5 响应超时，连接已关闭；请重连并读取配置确认是否保存。');

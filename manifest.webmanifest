@@ -1,0 +1,18 @@
+{
+  "name": "场记 · Capsule 设备管理",
+  "short_name": "Capsule管理",
+  "description": "通过蓝牙连接 M5 Capsule，查询电量续航并配置 Polar H10 与 R1 戒指默认编号。",
+  "start_url": "./mobile.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f4f5ef",
+  "theme_color": "#173b34",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-const CACHE = 'capsule-manager-v4';
+const CACHE = 'capsule-manager-v5';
 const ASSETS = [
   './', './index.html', './mobile.html', './style.css',
   './app.js', './protocol.js', './transport.js',

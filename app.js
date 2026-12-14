@@ -1,9 +1,10 @@
 import {
   RpcClient, validateConfig, configurationLocked,
   estimateBattery, captureErrorMessage, formatCapsuleId, parseRingBattery,
+  formatAge, runBoundedPool,
 } from './protocol.js';
 import {
-  BleTransport, SerialTransport, pickNearbySensorId,
+  BleTransport, SerialTransport, pickCapsuleDevice, pickNearbySensorId,
   listAuthorizedCapsules, readRingBatteryDirect,
 } from './transport.js';
 
@@ -11,6 +12,17 @@ const $ = id => document.getElementById(id);
 const setText = (id, text) => { const el = $(id); if (el) el.textContent = text; };
 const setHidden = (id, hidden) => { const el = $(id); if (el) el.hidden = hidden; };
 const setDisabled = (id, disabled) => { const el = $(id); if (el) el.disabled = disabled; };
+
+// <= 5 BLE Capsules stay continuously connected; > 5 auto-switch to a 4-slot
+// bounded short-lived polling pool so PC (Intel AX200/AX201 ~7-10 slots) and
+// Android (4-7 slots) can monitor 13-30+ M5 Capsules in one table reliably.
+const MAX_LIVE_BLE = 5;
+const POOL_CONCURRENCY = 4;
+const LIVE_POLL_MS = 5000;
+const POOL_POLL_MS = 10000;
+const SLOT_COOLDOWN_MS = 90;
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 const STATE_LABELS = {
   idle: '待机', configuring: '保存配置', connecting: '配对连接中', ready: '配对成功',
@@ -32,6 +44,31 @@ let globalBusy = false;
 let dirty = false;
 let usbCounter = 0;
 let supportsGetDevices = false;
+let poolSweepRunning = false;
+let sweepProgress = '';
+let pollTimer = null;
+
+// Priority semaphore capping concurrent physical BLE GATT links in Pool Mode.
+let activeBleSlots = 0;
+const slotWaiters = [];
+function acquireBleSlot(priority = false) {
+  if (activeBleSlots < POOL_CONCURRENCY) {
+    activeBleSlots++;
+    return Promise.resolve();
+  }
+  return new Promise(resolve => {
+    if (priority) slotWaiters.unshift(resolve);
+    else slotWaiters.push(resolve);
+  });
+}
+function releaseBleSlot() {
+  if (slotWaiters.length > 0) {
+    const next = slotWaiters.shift();
+    next();
+  } else {
+    activeBleSlots = Math.max(0, activeBleSlots - 1);
+  }
+}
 
 const setMessage = (text, error = false) => {
   const el = $('message');
@@ -40,16 +77,41 @@ const setMessage = (text, error = false) => {
   el.classList.toggle('error', error);
 };
 
+function bleSessions() {
+  return [...sessions.values()].filter(s => s.kind === 'ble');
+}
+
+function usbSessions() {
+  return [...sessions.values()].filter(s => s.kind === 'usb');
+}
+
+function isPoolMode() {
+  return bleSessions().length > MAX_LIVE_BLE;
+}
+
 function getSelectedSession() {
   return selectedKey ? sessions.get(selectedKey) || null : null;
 }
 
-function connectedSessions() {
+function liveConnectedSessions() {
   return [...sessions.values()].filter(s => s.connected);
 }
 
+function manageableSessions() {
+  const pool = isPoolMode();
+  return [...sessions.values()].filter(s =>
+    s.kind === 'usb' ? s.connected : (pool ? Boolean(s.device) : s.connected));
+}
+
+function canActOnSession(session) {
+  if (!session) return false;
+  if (session.kind === 'usb') return session.connected;
+  return isPoolMode() ? Boolean(session.device) : session.connected;
+}
+
 function anyOfflineBleSessions() {
-  return [...sessions.values()].some(s => s.kind === 'ble' && !s.connected && s.device);
+  if (isPoolMode()) return false;
+  return bleSessions().some(s => !s.connected && s.device);
 }
 
 function capsuleIdOf(session) {
@@ -57,7 +119,8 @@ function capsuleIdOf(session) {
 }
 
 function isSessionLocked(session) {
-  if (!session || !session.connected || !session.status) return true;
+  if (!session || !session.status) return true;
+  if (!canActOnSession(session)) return true;
   if (session.status.config_store !== 'ready') return true;
   return configurationLocked(session.status);
 }
@@ -74,27 +137,50 @@ function makeEl(tag, className, text) {
   return el;
 }
 
+function sessionAgeText(session) {
+  if (!session.lastSyncAt) return '';
+  const sec = Math.max(0, Math.round((Date.now() - session.lastSyncAt) / 1000));
+  return formatAge(sec);
+}
+
 function renderFleetTable() {
   const tbody = $('fleet-tbody');
   if (!tbody) return;
   const list = [...sessions.values()];
-  const online = list.filter(s => s.connected).length;
+  const pool = isPoolMode();
+  const bleCount = bleSessions().length;
+  const usbOnline = usbSessions().filter(s => s.connected).length;
+  const liveOnline = liveConnectedSessions().length;
+  const readyCount = pool
+    ? bleSessions().filter(s => s.lastSyncAt && !s.lastError).length + usbOnline
+    : liveOnline;
 
-  setText('fleet-count', `${online} 台在线`);
-  setText('fleet-summary', list.length
-    ? `当前已连接 ${online} 台 M5（列表共 ${list.length} 台）。点击任意行切换下方单机详情与 Polar / 戒指配对目标。`
-    : '当前已连接 0 台 M5。点击任意行可切换下方单机详情与 Polar / 戒指配对目标。');
+  if (pool) {
+    setText('fleet-count', sweepProgress || `共 ${list.length} 台 · ${POOL_CONCURRENCY}路池`);
+    setText('fleet-summary',
+      `当前共 ${list.length} 台 M5（已自动启用 ${POOL_CONCURRENCY} 路并发轮询池，避开蓝牙芯片 7–10 条硬件连接上限；已成功读取 ${readyCount}/${list.length} 台）。点任意行可单独配置 Polar 与戒指。`);
+  } else {
+    setText('fleet-count', `${liveOnline} 台在线`);
+    setText('fleet-summary', list.length
+      ? `当前已连接 ${liveOnline} 台 M5（列表共 ${list.length} 台；超过 ${MAX_LIVE_BLE} 台时自动切入 ${POOL_CONCURRENCY} 路轮询池以支持 13+ 台）。点击任意行切换单机配对。`
+      : `当前已连接 0 台 M5。支持逐台添加 13+ 台（≤ ${MAX_LIVE_BLE} 台实时长连，> ${MAX_LIVE_BLE} 台自动启用 ${POOL_CONCURRENCY} 路轮询池）。`);
+  }
 
   const conn = $('connection');
   if (conn) {
-    conn.textContent = online > 0 ? `已连接 ${online} 台` : '未连接';
-    conn.classList.toggle('connected', online > 0);
+    if (pool) {
+      conn.textContent = `轮询池 ${list.length} 台`;
+      conn.classList.toggle('connected', true);
+    } else {
+      conn.textContent = liveOnline > 0 ? `已连接 ${liveOnline} 台` : '未连接';
+      conn.classList.toggle('connected', liveOnline > 0);
+    }
   }
 
   tbody.textContent = '';
   if (!list.length) {
     const tr = makeEl('tr', 'empty-row');
-    const td = makeEl('td', '', '尚未连接 M5。点击上方「蓝牙添加 M5」加入设备后，将在此同时展示所有 M5 与对应戒指的电量。');
+    const td = makeEl('td', '', '尚未连接 M5。点击上方「蓝牙添加 M5」加入设备后，将在此同时展示所有 M5 与对应戒指的电量（支持 13+ 台）。');
     td.colSpan = 7;
     tr.appendChild(td);
     tbody.appendChild(tr);
@@ -109,8 +195,10 @@ function renderFleetTable() {
     const ringId = s.config?.ring_id || '';
     const ringBatt = parseRingBattery(s.status, s.localRingBattery, ringId);
     const isSel = s.key === selectedKey;
+    const isPooledBle = pool && s.kind === 'ble';
+    const isOfflineVisual = isPooledBle ? Boolean(s.lastError && !s.lastSyncAt) : !s.connected;
 
-    const tr = makeEl('tr', `fleet-row${isSel ? ' is-selected' : ''}${s.connected ? '' : ' is-offline'}`);
+    const tr = makeEl('tr', `fleet-row${isSel ? ' is-selected' : ''}${isOfflineVisual ? ' is-offline' : ''}`);
     tr.dataset.key = s.key;
     tr.addEventListener('click', event => {
       if (event.target.closest('button')) return;
@@ -124,39 +212,51 @@ function renderFleetTable() {
     idMain.appendChild(makeEl('span', 'chip', s.kind === 'ble' ? 'BLE' : 'USB'));
     if (isSel) idMain.appendChild(makeEl('span', 'chip selected', '当前'));
     if (!idInfo.full && s.status?.name) idMain.appendChild(makeEl('span', 'chip legacy', '旧固件6位'));
-    if (!s.connected) idMain.appendChild(makeEl('span', 'chip offline', '已断开'));
+    if (s.syncState === 'syncing') {
+      idMain.appendChild(makeEl('span', 'chip syncing', '读取中'));
+    } else if (isPooledBle) {
+      if (s.lastError) idMain.appendChild(makeEl('span', 'chip offline', '未响应'));
+      else if (s.lastSyncAt) idMain.appendChild(makeEl('span', 'chip pooled', '池在线'));
+      else idMain.appendChild(makeEl('span', 'chip', '待轮询'));
+    } else if (!s.connected) {
+      idMain.appendChild(makeEl('span', 'chip offline', '已断开'));
+    }
     tdId.appendChild(idMain);
-    tdId.appendChild(makeEl('div', 'cell-sub', idInfo.colonId ? `${idInfo.displayName} (${idInfo.colonId})` : idInfo.displayName));
+    const age = sessionAgeText(s);
+    const subParts = [idInfo.colonId ? `${idInfo.displayName} (${idInfo.colonId})` : idInfo.displayName];
+    if (isPooledBle && age) subParts.push(`更新 ${age}`);
+    if (s.lastError) subParts.push(s.lastError);
+    tdId.appendChild(makeEl('div', 'cell-sub', subParts.join(' · ')));
     tr.appendChild(tdId);
 
     // Col 2: M5 Battery
     const tdBatt = document.createElement('td');
     const bMain = makeEl('div', 'cell-main');
-    bMain.appendChild(makeEl('span', `batt-pill ${m5Tone}`, batt.valid ? `${batt.percent}%` : '未知'));
+    bMain.appendChild(makeEl('span', `batt-pill ${m5Tone}`, batt.valid ? `${batt.percent}%` : (s.syncState === 'syncing' ? '读取中' : '未知')));
     tdBatt.appendChild(bMain);
     tdBatt.appendChild(makeEl('div', 'cell-sub', batt.valid
       ? `${(batt.millivolts / 1000).toFixed(2)} V · 约 ${batt.runtimeMin} 分`
-      : (s.connected ? '未读到有效电压' : '断开前无数据')));
+      : (isPooledBle ? '等待轮询读取' : (s.connected ? '未读到有效电压' : '断开前无数据'))));
     tr.appendChild(tdBatt);
 
     // Col 3: Paired Polar
     const tdPolar = document.createElement('td');
-    tdPolar.appendChild(makeEl('span', polarId ? 'mono-id' : 'cell-sub', polarId || '未设置'));
+    tdPolar.appendChild(makeEl('span', polarId ? 'mono-id' : 'cell-sub', polarId || (s.config ? '未设置' : '待读取')));
     tr.appendChild(tdPolar);
 
     // Col 4: Paired Ring
     const tdRing = document.createElement('td');
-    tdRing.appendChild(makeEl('span', ringId ? 'mono-id' : 'cell-sub', ringId ? `RR_${ringId}` : '未设置'));
+    tdRing.appendChild(makeEl('span', ringId ? 'mono-id' : 'cell-sub', ringId ? `RR_${ringId}` : (s.config ? '未设置' : '待读取')));
     tr.appendChild(tdRing);
 
     // Col 5: Ring Battery
     const tdRingBatt = document.createElement('td');
     const rbMain = makeEl('div', 'cell-main');
     rbMain.appendChild(makeEl('span', `batt-pill ${ringBatt.tone}`, ringBatt.label));
-    if (s.connected && ringId) {
+    if (canActOnSession(s) && ringId) {
       const btnProbe = makeEl('button', 'mini-btn', ringBatt.supported ? '测电量' : '网页直读');
       btnProbe.type = 'button';
-      btnProbe.disabled = s.busy || globalBusy || (!ringBatt.supported && !(globalThis.isSecureContext && navigator.bluetooth));
+      btnProbe.disabled = s.busy || (!ringBatt.supported && !(globalThis.isSecureContext && navigator.bluetooth));
       btnProbe.addEventListener('click', () => probeRingForSession(s));
       rbMain.appendChild(btnProbe);
     }
@@ -166,7 +266,9 @@ function renderFleetTable() {
 
     // Col 6: State / SD
     const tdState = document.createElement('td');
-    const stText = s.connected ? (STATE_LABELS[s.status?.state] || '未知') : '已断开';
+    const stText = s.status
+      ? (STATE_LABELS[s.status.state] || '未知')
+      : (s.syncState === 'syncing' ? '读取中…' : (isPooledBle ? '待读取' : '已断开'));
     const sdText = s.status?.sd === 'ready' ? 'SD 正常' : (s.status ? 'SD 未就绪' : '—');
     tdState.appendChild(makeEl('div', 'cell-main', stText));
     tdState.appendChild(makeEl('div', 'cell-sub', `${sdText}${s.status?.firmware ? ` · ${s.status.firmware}` : ''}`));
@@ -185,18 +287,32 @@ function renderFleetTable() {
     });
     actBox.appendChild(btnSel);
 
-    if (s.connected) {
+    if (canActOnSession(s)) {
       const btnBeep = makeEl('button', 'mini-btn subtle', '响一声');
       btnBeep.type = 'button';
-      btnBeep.disabled = s.busy || globalBusy;
+      btnBeep.disabled = s.busy;
       btnBeep.addEventListener('click', () => identifySession(s));
       actBox.appendChild(btnBeep);
 
-      const btnDisc = makeEl('button', 'mini-btn danger', '断开');
-      btnDisc.type = 'button';
-      btnDisc.disabled = s.busy || globalBusy;
-      btnDisc.addEventListener('click', () => disconnectSession(s));
-      actBox.appendChild(btnDisc);
+      if (isPooledBle) {
+        const btnRefresh = makeEl('button', 'mini-btn subtle', '刷新');
+        btnRefresh.type = 'button';
+        btnRefresh.disabled = s.busy;
+        btnRefresh.addEventListener('click', () => manualRefreshSingle(s));
+        actBox.appendChild(btnRefresh);
+
+        const btnRm = makeEl('button', 'mini-btn danger', '移除');
+        btnRm.type = 'button';
+        btnRm.disabled = s.busy;
+        btnRm.addEventListener('click', () => removeSession(s.key));
+        actBox.appendChild(btnRm);
+      } else {
+        const btnDisc = makeEl('button', 'mini-btn danger', '断开');
+        btnDisc.type = 'button';
+        btnDisc.disabled = s.busy || globalBusy;
+        btnDisc.addEventListener('click', () => disconnectSession(s));
+        actBox.appendChild(btnDisc);
+      }
     } else {
       if (s.kind === 'ble' && s.device) {
         const btnRe = makeEl('button', 'mini-btn', '重连');
@@ -304,9 +420,11 @@ function renderSelectedDetail(forceResetInputs = false) {
 
   const idInfo = capsuleIdOf(s);
   setText('device-name', idInfo.displayName);
-  const channelText = s.kind === 'ble' ? '蓝牙 BLE' : 'USB 串口';
+  const poolBle = isPoolMode() && s.kind === 'ble';
+  const channelText = s.kind === 'ble' ? (poolBle ? '蓝牙 BLE（4路轮询池 · 按需直连）' : '蓝牙 BLE') : 'USB 串口';
+  const age = sessionAgeText(s);
   const idHint = idInfo.full
-    ? `完整 12 位编号：${idInfo.id}（${idInfo.colonId}）· ${channelText}${s.connected ? '' : ' · 已断开'}`
+    ? `完整 12 位编号：${idInfo.id}（${idInfo.colonId}）· ${channelText}${age ? ` · 更新 ${age}` : ''}`
     : `当前固件仅上报 ${idInfo.id.length} 位编号（${idInfo.id}），刷入 0.3.9+ 固件后显示完整 12 位 · ${channelText}`;
   setText('selected-id-meta', idHint);
   setText('config-title', `为 ${idInfo.id} 指定 Polar 与戒指编号`);
@@ -315,13 +433,13 @@ function renderSelectedDetail(forceResetInputs = false) {
     renderSelectedBattery(s.status.battery);
     renderSelectedRingBattery(s);
     setText('storage', s.status.sd === 'ready' ? '已识别' : '未就绪');
-    setText('capture-state', s.connected ? (STATE_LABELS[s.status.state] || '未知状态') : '已断开');
+    setText('capture-state', canActOnSession(s) ? (STATE_LABELS[s.status.state] || '未知状态') : '已断开');
     setText('firmware', `固件 ${s.status.firmware || '未知'}`);
     if (s.status.capture_supported === true) {
       setText('firmware-mode', '独立采集固件 · 多机总览 + 5 次短按流程');
     }
     const details = [];
-    if (s.connected && STAGE_HINTS[s.status.state]) details.push(STAGE_HINTS[s.status.state]);
+    if (canActOnSession(s) && STAGE_HINTS[s.status.state]) details.push(STAGE_HINTS[s.status.state]);
     const errMsg = captureErrorMessage(s.status.capture_error);
     if (errMsg) details.push(errMsg);
     if (Array.isArray(s.status.samples) && s.status.samples.some(n => Number(n) > 0)) {
@@ -334,19 +452,26 @@ function renderSelectedDetail(forceResetInputs = false) {
     setHidden('capture-detail', !detailText);
     const locked = isSessionLocked(s);
     setText('lock-notice', locked
-      ? (!s.connected ? '当前 M5 已断开，重连后可修改编号。'
+      ? (!canActOnSession(s) ? '当前 M5 已断开，重连后可修改编号。'
         : s.status.config_store !== 'ready' ? 'M5 配置存储异常，不能保存设置。'
           : 'M5 当前状态不允许修改编号。结束采集并保存数据后可修改。')
       : '');
+  } else {
+    for (const id of ['battery', 'ring-battery', 'storage', 'capture-state']) setText(id, '—');
+    setText('firmware', s.syncState === 'syncing' ? '正在读取固件状态…' : '等待读取');
+    setText('capture-detail', '');
+    setHidden('capture-detail', true);
   }
   renderSelectedConfigInputs(s, forceResetInputs);
 }
 
 function updateControls() {
-  const online = connectedSessions().length;
+  const pool = isPoolMode();
+  const totalCount = sessions.size;
+  const usableCount = manageableSessions().length;
   const s = getSelectedSession();
-  const sConnected = Boolean(s && s.connected);
-  const sBusy = Boolean(globalBusy || s?.busy);
+  const sCanAct = canActOnSession(s);
+  const sBusy = Boolean(s?.busy);
   const locked = isSessionLocked(s);
   const canBle = Boolean(globalThis.isSecureContext && navigator.bluetooth);
 
@@ -355,24 +480,30 @@ function updateControls() {
   const showAutoBtn = supportsGetDevices || anyOfflineBleSessions();
   setHidden('connect-all-ble', !showAutoBtn);
   setDisabled('connect-all-ble', globalBusy || !canBle);
-  setDisabled('refresh-all', globalBusy || online === 0);
-  setHidden('disconnect-all', online === 0);
+  setDisabled('refresh-all', globalBusy || usableCount === 0);
+  setHidden('disconnect-all', totalCount === 0);
   setDisabled('disconnect-all', globalBusy);
+  const discAllBtn = $('disconnect-all');
+  if (discAllBtn) discAllBtn.textContent = pool ? '清空全部' : '全部断开';
 
-  setHidden('disconnect', !sConnected);
-  setDisabled('disconnect', sBusy);
-  for (const id of ['reload', 'identify', 'check-battery']) setDisabled(id, sBusy || !sConnected);
+  const discBtn = $('disconnect');
+  if (discBtn) {
+    discBtn.textContent = (pool && s?.kind === 'ble') ? '移出列表' : '断开此台';
+    setHidden('disconnect', !s || (!s.connected && !(pool && s.kind === 'ble')));
+    setDisabled('disconnect', sBusy || globalBusy);
+  }
+  for (const id of ['reload', 'identify', 'check-battery']) setDisabled(id, sBusy || !sCanAct);
   const ringId = s?.config?.ring_id || '';
   const ringSupported = Boolean(s?.status && (s.status.ring_bat || s.status.ring_battery));
-  setDisabled('check-ring-battery', sBusy || !sConnected || !ringId || (!ringSupported && !canBle));
+  setDisabled('check-ring-battery', sBusy || !sCanAct || !ringId || (!ringSupported && !canBle));
 
-  const fieldsDisabled = sBusy || locked || !sConnected || !s?.config;
+  const fieldsDisabled = sBusy || locked || !sCanAct || !s?.config;
   setDisabled('polar-fields', fieldsDisabled);
   setDisabled('ring-fields', fieldsDisabled);
   setDisabled('save', fieldsDisabled || !dirty);
   setDisabled('pick-polar', fieldsDisabled || !canBle);
   setDisabled('pick-ring', fieldsDisabled || !canBle);
-  setHidden('lock-notice', !s || !locked);
+  setHidden('lock-notice', !s || !s.status || !locked);
 }
 
 function renderAll(forceResetInputs = false) {
@@ -390,34 +521,39 @@ function selectSession(key) {
   return true;
 }
 
-function removeSession(key) {
+async function removeSession(key) {
   const s = sessions.get(key);
-  if (!s || s.connected) return;
+  if (!s) return;
+  if (s.connected) {
+    try { await s.transport?.close(true); } catch {}
+    s.connected = false;
+  }
   sessions.delete(key);
   if (selectedKey === key) {
-    const next = connectedSessions()[0] || [...sessions.values()][0] || null;
+    const next = manageableSessions()[0] || [...sessions.values()][0] || null;
     selectedKey = next ? next.key : null;
     dirty = false;
   }
   renderAll(true);
 }
 
-async function refreshSessionStatus(session, { alsoConfig = false, autoProbeRing = false } = {}) {
-  if (!session.connected || !session.client) return null;
-  const status = await session.client.call('status.get');
+async function readStatusAndConfig(session, client, { alsoConfig = false, autoProbeRing = false } = {}) {
+  const status = await client.call('status.get');
   session.status = status;
   if (alsoConfig || !session.config) {
-    session.config = validateConfig(await session.client.call('config.get'));
+    session.config = validateConfig(await client.call('config.get'));
   }
   if (session.localRingBattery && session.localRingBattery.ringId !== session.config?.ring_id) {
     session.localRingBattery = null;
   }
+  session.lastSyncAt = Date.now();
+  session.lastError = '';
   if (autoProbeRing && !session.ringProbeAutoTriggered && status.state === 'idle' &&
       (status.ring_bat || status.ring_battery) && session.config?.ring_id) {
     const rb = parseRingBattery(status, null, session.config.ring_id);
     if (rb.state === 'idle') {
       session.ringProbeAutoTriggered = true;
-      session.client.call('ring.battery').catch(() => {});
+      await client.call('ring.battery').catch(() => {});
     }
   }
   return status;
@@ -428,34 +564,100 @@ function makeDisconnectHandler(session) {
     if (!session.connected) return;
     session.connected = false;
     session.busy = false;
-    const idInfo = capsuleIdOf(session);
     if (session.kind === 'usb') {
+      const idInfo = capsuleIdOf(session);
       sessions.delete(session.key);
       if (selectedKey === session.key) {
-        const next = connectedSessions()[0] || [...sessions.values()][0] || null;
+        const next = manageableSessions()[0] || [...sessions.values()][0] || null;
         selectedKey = next ? next.key : null;
         dirty = false;
       }
-    } else if (selectedKey === session.key) {
-      dirty = false;
+      setMessage(`${idInfo.displayName} USB 已断开。其余设备不受影响。`);
+      renderAll(true);
+      return;
     }
+    if (isPoolMode()) {
+      renderAll(false);
+      return;
+    }
+    const idInfo = capsuleIdOf(session);
+    if (selectedKey === session.key) dirty = false;
     setMessage(`${idInfo.displayName} 已断开连接。其余已连 M5 不受影响。`);
     renderAll(selectedKey === session.key || !selectedKey);
   };
 }
 
-async function attachBleDevice(device) {
-  const existing = device?.id ? sessions.get(`ble:${device.id}`) : null;
-  if (existing && existing.connected) {
-    selectSession(existing.key);
-    await refreshSessionStatus(existing, { alsoConfig: true });
-    renderAll(true);
-    setMessage(`${capsuleIdOf(existing).displayName} 已在连接列表中，已为您选中并刷新。`);
-    return existing;
+// Execute an RPC workflow against a session cleanly in BOTH Live Mode and Pool Mode.
+async function withSessionClient(session, action, { priority = false } = {}) {
+  if (!session) throw new Error('未选中设备。');
+  if (session.kind === 'usb') {
+    if (!session.connected || !session.client) throw new Error('USB 设备未连接。');
+    return action(session.client);
   }
+  // If already live-connected (Live Mode), reuse existing client directly.
+  if (!isPoolMode() && session.connected && session.client) {
+    return action(session.client);
+  }
+  // Pool Mode (or temporary short-lived connect): acquire a bounded BLE slot,
+  // connect -> run action -> silently disconnect to free controller slot.
+  if (!session.device) throw new Error('缺少蓝牙设备句柄，请重新添加。');
+  await acquireBleSlot(priority);
+  const transport = new BleTransport(() => { session.connected = false; }, session.device);
+  session.transport = transport;
+  session.syncState = 'syncing';
+  renderAll(false);
+  try {
+    await transport.connect();
+    const client = new RpcClient(transport);
+    session.client = client;
+    session.connected = true;
+    const result = await action(client);
+    session.lastError = '';
+    return result;
+  } catch (error) {
+    session.lastError = (error?.message || String(error)).slice(0, 48);
+    throw error;
+  } finally {
+    session.connected = false;
+    session.client = null;
+    session.syncState = 'idle';
+    try { await transport.close(true); } catch {}
+    await delay(SLOT_COOLDOWN_MS);
+    releaseBleSlot();
+    renderAll(false);
+  }
+}
 
+async function releaseHeldBleForPoolMode() {
+  const held = bleSessions().filter(s => s.connected && s.transport);
+  if (!held.length) return;
+  await Promise.allSettled(held.map(async s => {
+    s.connected = false;
+    s.client = null;
+    try { await s.transport.close(true); } catch {}
+  }));
+  await delay(220);
+}
+
+function registerBleDevice(device) {
   const key = device?.id ? `ble:${device.id}` : `ble:${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const session = existing || {
+  let session = sessions.get(key);
+  if (!session) {
+    // Also match by exact Capsule-12char name if previously tracked under another key
+    if (device?.name) {
+      for (const existing of bleSessions()) {
+        if ((existing.status?.name || existing.device?.name) === device.name) {
+          session = existing;
+          break;
+        }
+      }
+    }
+  }
+  if (session) {
+    session.device = device;
+    return { session, isNew: false };
+  }
+  session = {
     key,
     kind: 'ble',
     device,
@@ -463,79 +665,120 @@ async function attachBleDevice(device) {
     transport: null,
     client: null,
     connected: false,
-    busy: true,
+    busy: false,
+    syncState: 'idle',
     status: null,
     config: null,
     localRingBattery: null,
+    lastSyncAt: 0,
+    lastError: '',
     ringProbeAutoTriggered: false,
   };
-  session.device = device;
+  sessions.set(key, session);
+  return { session, isNew: true };
+}
+
+async function connectKeepAliveBle(session) {
   session.busy = true;
-  session.ringProbeAutoTriggered = false;
-  const transport = new BleTransport(makeDisconnectHandler(session), device);
+  session.syncState = 'syncing';
+  renderAll(false);
+  const transport = new BleTransport(makeDisconnectHandler(session), session.device);
   session.transport = transport;
   try {
     await transport.connect();
-    // Resolve final key after requestDevice() populates transport.device.
-    session.device = transport.device;
-    const finalKey = transport.device?.id ? `ble:${transport.device.id}` : session.key;
-    if (finalKey !== session.key && sessions.has(finalKey)) {
-      const dup = sessions.get(finalKey);
-      if (dup.connected) {
-        await transport.close();
-        selectSession(dup.key);
-        setMessage(`${capsuleIdOf(dup).displayName} 已在连接列表中。`);
-        return dup;
-      }
-      sessions.delete(finalKey);
-    }
-    session.key = finalKey;
     session.client = new RpcClient(transport);
     session.connected = true;
-    sessions.set(session.key, session);
-    if (!selectedKey || !dirty) selectedKey = session.key;
-
-    await refreshSessionStatus(session, { alsoConfig: true, autoProbeRing: true });
-    // Deduplicate if same physical Capsule name was previously tracked offline under another key.
-    for (const [k, other] of sessions.entries()) {
-      if (k !== session.key && !other.connected && other.status?.name && other.status.name === session.status?.name) {
-        sessions.delete(k);
-      }
-    }
+    await readStatusAndConfig(session, session.client, { alsoConfig: true, autoProbeRing: true });
+    session.syncState = 'idle';
     session.busy = false;
     renderAll(selectedKey === session.key);
     return session;
   } catch (error) {
     session.busy = false;
+    session.syncState = 'idle';
     session.connected = false;
-    try { await transport.close(); } catch {}
+    session.lastError = (error?.message || String(error)).slice(0, 48);
+    try { await transport.close(true); } catch {}
     renderAll(false);
     throw error;
   }
 }
 
+async function syncPooledBleSession(session, { alsoConfig = false, autoProbeRing = true, priority = false } = {}) {
+  if (!sessions.has(session.key) || session.busy) return null;
+  session.busy = true;
+  try {
+    return await withSessionClient(session, async client => {
+      const st = await readStatusAndConfig(session, client, { alsoConfig, autoProbeRing });
+      return st;
+    }, { priority });
+  } finally {
+    session.busy = false;
+    renderAll(selectedKey === session.key && !dirty);
+  }
+}
+
 async function addBleCapsule() {
   if (globalBusy) return;
-  globalBusy = true; updateControls();
-  setMessage('请在浏览器蓝牙弹窗中选择一台 Capsule（可重复点击「蓝牙添加 M5」添加多台）…');
+  setMessage('请在浏览器蓝牙弹窗中选择一台 Capsule（可连续添加 13+ 台；超过 5 台自动切入 4 路轮询池）…');
+  let device;
   try {
-    const session = await attachBleDevice(null);
-    const idInfo = capsuleIdOf(session);
-    const batt = estimateBattery(session.status?.battery);
-    const count = connectedSessions().length;
-    if (isSessionLocked(session)) {
-      setMessage(`已加入 ${idInfo.displayName}（共 ${count} 台在线）。该机正在采集中，编号只读。`);
-    } else if (batt.valid && (batt.level === 'critical' || batt.level === 'low')) {
-      setMessage(`已加入 ${idInfo.displayName}（${batt.label}，约 ${batt.runtimeMin} 分钟），共 ${count} 台在线，建议先充电。`, true);
-    } else {
-      setMessage(`已加入 ${idInfo.displayName}（共 ${count} 台在线）。可继续点「蓝牙添加 M5」同时连接其余板子。`);
-    }
+    device = await pickCapsuleDevice();
   } catch (error) {
     if (error?.name === 'NotFoundError') setMessage('已取消添加蓝牙设备。');
     else setMessage(error.message || String(error), true);
+    return;
+  }
+
+  const wasPool = isPoolMode();
+  const { session, isNew } = registerBleDevice(device);
+  if (!selectedKey || !dirty) selectedKey = session.key;
+  renderAll(selectedKey === session.key && !dirty);
+
+  const nowPool = isPoolMode();
+  globalBusy = true; updateControls();
+  try {
+    if (nowPool) {
+      if (!wasPool) {
+        setMessage(`列表已达 ${bleSessions().length} 台，自动切换为 ${POOL_CONCURRENCY} 路并发轮询池（避开蓝牙芯片并发上限），正在读取 ${capsuleIdOf(session).displayName}…`);
+        await releaseHeldBleForPoolMode();
+      } else {
+        setMessage(`已将 ${capsuleIdOf(session).displayName} 加入总览表（共 ${sessions.size} 台），正在读取状态与电量…`);
+      }
+      try {
+        await syncPooledBleSession(session, { alsoConfig: true, autoProbeRing: true, priority: true });
+        const idInfo = capsuleIdOf(session);
+        const batt = estimateBattery(session.status?.battery);
+        setMessage(`已加入并读取 ${idInfo.displayName}（共 ${sessions.size} 台，${POOL_CONCURRENCY} 路轮询池运行中）${batt.valid ? ` · M5 电量约 ${batt.percent}%` : ''}。`,
+          batt.valid && (batt.level === 'critical' || batt.level === 'low'));
+      } catch (error) {
+        // Keep the device in the table so subsequent sweeps can pick it up!
+        setMessage(`${capsuleIdOf(session).displayName} 已保留在总览表（共 ${sessions.size} 台），首次读取暂未成功（${error.message || error}），下轮轮询将自动重试。`, true);
+      }
+    } else if (!isNew && session.connected) {
+      selectSession(session.key);
+      await readStatusAndConfig(session, session.client, { alsoConfig: true });
+      renderAll(true);
+      setMessage(`${capsuleIdOf(session).displayName} 已在连接列表中，已为您选中并刷新。`);
+    } else {
+      await connectKeepAliveBle(session);
+      const idInfo = capsuleIdOf(session);
+      const batt = estimateBattery(session.status?.battery);
+      const count = liveConnectedSessions().length;
+      if (isSessionLocked(session)) {
+        setMessage(`已加入 ${idInfo.displayName}（共 ${count} 台在线）。该机正在采集中，编号只读。`);
+      } else if (batt.valid && (batt.level === 'critical' || batt.level === 'low')) {
+        setMessage(`已加入 ${idInfo.displayName}（${batt.label}，约 ${batt.runtimeMin} 分钟），共 ${count} 台在线，建议先充电。`, true);
+      } else {
+        setMessage(`已加入 ${idInfo.displayName}（共 ${count} 台在线）。可继续点「蓝牙添加 M5」添加其余板子。`);
+      }
+    }
+  } catch (error) {
+    setMessage(`${capsuleIdOf(session).displayName} 连接失败（已保留在列表，可点重连）：${error.message || error}`, true);
   } finally {
     globalBusy = false;
     renderAll(false);
+    scheduleNextPoll();
   }
 }
 
@@ -543,30 +786,38 @@ async function connectAllAuthorizedBle() {
   if (globalBusy) return;
   globalBusy = true; updateControls();
   try {
-    const candidates = new Map();
-    for (const s of sessions.values()) {
-      if (s.kind === 'ble' && !s.connected && s.device) candidates.set(s.device.id || s.key, s.device);
-    }
-    for (const dev of await listAuthorizedCapsules()) {
-      const k = dev.id ? `ble:${dev.id}` : '';
-      if (k && sessions.get(k)?.connected) continue;
-      candidates.set(dev.id || dev.name || Math.random().toString(), dev);
-    }
-    const list = [...candidates.values()];
+    const granted = await listAuthorizedCapsules();
+    for (const dev of granted) registerBleDevice(dev);
+    const list = bleSessions();
     if (!list.length) {
-      setMessage('暂无未连接的已授权 M5。请点「蓝牙添加 M5」逐台授权加入（支持同时在线）。');
+      setMessage('暂无已授权 M5。请点「蓝牙添加 M5」逐台加入（支持 13+ 台自动轮询池）。');
       return;
     }
-    setMessage(`正在并发重连 ${list.length} 台已授权 M5…`);
-    const results = await Promise.allSettled(list.map(dev => attachBleDevice(dev)));
-    const okCount = results.filter(r => r.status === 'fulfilled').length;
-    const failCount = results.length - okCount;
-    setMessage(okCount > 0
-      ? `已并发连回 ${okCount} 台 M5${failCount ? `（另有 ${failCount} 台未在附近或未开机）` : ''}，当前共 ${connectedSessions().length} 台在线。`
-      : `尝试重连 ${list.length} 台已授权 M5 均未成功，请确认设备已开机且在蓝牙范围内。`, okCount === 0);
+    if (!selectedKey) selectedKey = list[0].key;
+    renderAll(true);
+
+    if (isPoolMode()) {
+      await releaseHeldBleForPoolMode();
+      setMessage(`已加载 ${list.length} 台已授权 M5，正在以 ${POOL_CONCURRENCY} 路轮询池批量读取…`);
+      const { ok, total } = await runPoolSweep({ alsoConfig: true, autoProbeRing: true, showProgress: true });
+      setMessage(`已通过 ${POOL_CONCURRENCY} 路轮询池读取 ${ok}/${total} 台 M5，全部 ${list.length} 台已保留在总览表中。`, ok === 0);
+    } else {
+      const offline = list.filter(s => !s.connected && s.device);
+      if (!offline.length) {
+        setMessage(`全部 ${list.length} 台已授权 M5 均已在线。`);
+        return;
+      }
+      setMessage(`正在并发连回 ${offline.length} 台已授权 M5…`);
+      const results = await Promise.allSettled(offline.map(s => connectKeepAliveBle(s)));
+      const ok = results.filter(r => r.status === 'fulfilled').length;
+      setMessage(ok > 0
+        ? `已连回 ${ok}/${offline.length} 台 M5，当前共 ${liveConnectedSessions().length} 台在线。`
+        : `尝试重连 ${offline.length} 台已授权 M5 均未成功，请确认已开机并在蓝牙范围内。`, ok === 0);
+    }
   } finally {
     globalBusy = false;
     renderAll(false);
+    scheduleNextPoll();
   }
 }
 
@@ -584,9 +835,12 @@ async function addUsbCapsule() {
     client: null,
     connected: false,
     busy: true,
+    syncState: 'syncing',
     status: null,
     config: null,
     localRingBattery: null,
+    lastSyncAt: 0,
+    lastError: '',
     ringProbeAutoTriggered: false,
   };
   const transport = new SerialTransport(makeDisconnectHandler(session));
@@ -597,12 +851,14 @@ async function addUsbCapsule() {
     session.connected = true;
     sessions.set(key, session);
     if (!selectedKey || !dirty) selectedKey = key;
-    await refreshSessionStatus(session, { alsoConfig: true, autoProbeRing: true });
+    await readStatusAndConfig(session, session.client, { alsoConfig: true, autoProbeRing: true });
     session.busy = false;
+    session.syncState = 'idle';
     renderAll(selectedKey === key);
-    setMessage(`已通过 USB 加入 ${capsuleIdOf(session).displayName}（当前共 ${connectedSessions().length} 台在线）。`);
+    setMessage(`已通过 USB 加入 ${capsuleIdOf(session).displayName}（当前列表共 ${sessions.size} 台）。`);
   } catch (error) {
     session.busy = false;
+    session.syncState = 'idle';
     session.connected = false;
     sessions.delete(key);
     try { await transport.close(); } catch {}
@@ -618,8 +874,9 @@ async function reconnectBleSession(session) {
   if (session.busy || globalBusy || !session.device) return;
   setMessage(`正在重连 ${capsuleIdOf(session).displayName}…`);
   try {
-    await attachBleDevice(session.device);
-    setMessage(`已重新连接 ${capsuleIdOf(session).displayName}。`);
+    if (isPoolMode()) await syncPooledBleSession(session, { alsoConfig: true, autoProbeRing: true, priority: true });
+    else await connectKeepAliveBle(session);
+    setMessage(`已重新连接并读取 ${capsuleIdOf(session).displayName}。`);
   } catch (error) {
     setMessage(`${capsuleIdOf(session).displayName} 重连失败：${error.message || error}`, true);
   }
@@ -627,6 +884,11 @@ async function reconnectBleSession(session) {
 
 async function disconnectSession(session) {
   if (!session || session.busy) return;
+  if (isPoolMode() && session.kind === 'ble') {
+    await removeSession(session.key);
+    setMessage(`已将 ${capsuleIdOf(session).displayName} 移出监控列表。`);
+    return;
+  }
   session.busy = true; updateControls();
   try { await session.transport?.close(); } finally { session.busy = false; renderAll(false); }
 }
@@ -634,17 +896,38 @@ async function disconnectSession(session) {
 async function disconnectAllSessions() {
   if (globalBusy) return;
   globalBusy = true; updateControls();
+  const pool = isPoolMode();
   try {
-    await Promise.allSettled(connectedSessions().map(s => s.transport?.close()));
-    setMessage('已断开所有 M5 连接。');
+    await Promise.allSettled([...sessions.values()].map(s => s.transport?.close(true)));
+    for (const s of sessions.values()) { s.connected = false; s.client = null; }
+    if (pool) {
+      sessions.clear();
+      selectedKey = null;
+      dirty = false;
+      setMessage('已清空全部 M5 列表并释放连接。');
+    } else {
+      setMessage('已断开所有 M5 连接。');
+    }
   } finally {
     globalBusy = false;
     renderAll(true);
   }
 }
 
+async function manualRefreshSingle(session) {
+  if (!canActOnSession(session) || session.busy) return;
+  setMessage(`正在优先刷新 ${capsuleIdOf(session).displayName}…`);
+  try {
+    await syncPooledBleSession(session, { alsoConfig: !dirty || session.key !== selectedKey, autoProbeRing: true, priority: true });
+    const batt = estimateBattery(session.status?.battery);
+    setMessage(`已刷新 ${capsuleIdOf(session).displayName}${batt.valid ? `：M5 约 ${batt.percent}%` : ''}。`);
+  } catch (error) {
+    setMessage(`${capsuleIdOf(session).id} 刷新失败：${error.message || error}`, true);
+  }
+}
+
 async function probeRingForSession(session) {
-  if (!session?.connected || session.busy) return;
+  if (!canActOnSession(session) || session.busy) return;
   const ringId = session.config?.ring_id || '';
   if (!ringId) { setMessage(`${capsuleIdOf(session).id} 尚未设置配对戒指编号。`, true); return; }
 
@@ -652,12 +935,19 @@ async function probeRingForSession(session) {
   session.busy = true; renderAll(false);
   try {
     if (supportsM5Probe) {
-      const res = await session.client.call('ring.battery');
-      await refreshSessionStatus(session);
+      const res = await withSessionClient(session, async client => {
+        const r = await client.call('ring.battery');
+        await readStatusAndConfig(session, client);
+        return r;
+      }, { priority: true });
       if (res?.probing) {
-        setMessage(`已通知 ${capsuleIdOf(session).id} 探测戒指 RR_${ringId} 电量，约 2–5 秒自动更新…`);
-        setTimeout(() => { if (session.connected && !session.busy) pollSingleSession(session); }, 2200);
-        setTimeout(() => { if (session.connected && !session.busy) pollSingleSession(session); }, 5200);
+        setMessage(`已通知 ${capsuleIdOf(session).id} 探测戒指 RR_${ringId} 电量，约 3–5 秒自动读回…`);
+        setTimeout(() => {
+          if (sessions.has(session.key) && !session.busy) {
+            if (isPoolMode() && session.kind === 'ble') syncPooledBleSession(session, { autoProbeRing: false }).catch(() => {});
+            else pollSingleLiveSession(session);
+          }
+        }, 3800);
       } else {
         const rb = parseRingBattery(session.status, session.localRingBattery, ringId);
         setMessage(rb.valid
@@ -680,10 +970,10 @@ async function probeRingForSession(session) {
 }
 
 async function identifySession(session) {
-  if (!session?.connected || session.busy) return;
+  if (!canActOnSession(session) || session.busy) return;
   session.busy = true; renderAll(false);
   try {
-    await session.client.call('identify');
+    await withSessionClient(session, client => client.call('identify'), { priority: true });
     setMessage(`已让 ${capsuleIdOf(session).displayName} 发出提示音。`);
   } catch (error) {
     setMessage(`${capsuleIdOf(session).id} 响一声失败：${error.message || error}`, true);
@@ -693,37 +983,84 @@ async function identifySession(session) {
   }
 }
 
-async function refreshAllSessions() {
-  const list = connectedSessions();
-  if (!list.length || globalBusy) return;
-  globalBusy = true; updateControls();
-  setMessage(`正在并发刷新 ${list.length} 台 M5 的状态、电量与对应戒指电量…`);
+async function runPoolSweep({ alsoConfig = false, autoProbeRing = true, triggerRingProbe = false, showProgress = false } = {}) {
+  if (poolSweepRunning) return { ok: 0, total: 0 };
+  poolSweepRunning = true;
+  const targets = bleSessions().filter(s => s.device);
+  const total = targets.length;
+  let done = 0, ok = 0;
   try {
-    const results = await Promise.allSettled(list.map(async s => {
-      if (s.busy) return;
+    if (showProgress) { sweepProgress = `轮询 0/${total}`; renderFleetTable(); }
+    await runBoundedPool(targets, POOL_CONCURRENCY, async s => {
+      if (!sessions.has(s.key) || s.busy) { done++; return; }
       s.busy = true;
       try {
-        const st = await refreshSessionStatus(s, { alsoConfig: !dirty || s.key !== selectedKey });
-        if (st && st.state === 'idle' && (st.ring_bat || st.ring_battery) && s.config?.ring_id) {
-          await s.client.call('ring.battery').catch(() => {});
-          await refreshSessionStatus(s);
-        }
+        await withSessionClient(s, async client => {
+          const st = await readStatusAndConfig(s, client, {
+            alsoConfig: alsoConfig || !s.config || (!dirty && s.key !== selectedKey),
+            autoProbeRing,
+          });
+          if (triggerRingProbe && st.state === 'idle' && (st.ring_bat || st.ring_battery) && s.config?.ring_id) {
+            await client.call('ring.battery').catch(() => {});
+          }
+        }, { priority: false });
+        ok++;
       } finally {
         s.busy = false;
+        done++;
+        if (showProgress) sweepProgress = `轮询 ${done}/${total}`;
+        renderAll(false);
       }
-    }));
-    const ok = results.filter(r => r.status === 'fulfilled').length;
-    setMessage(`已刷新 ${ok}/${list.length} 台 M5；支持自动探测的板子将在数秒内同步最新戒指电量。`);
-    setTimeout(() => { pollAllSessions(); }, 2500);
+    });
+    // Also refresh any live USB Capsules alongside the BLE pool.
+    await Promise.allSettled(usbSessions().filter(s => s.connected && !s.busy).map(s => pollSingleLiveSession(s)));
+    return { ok, total };
+  } finally {
+    poolSweepRunning = false;
+    sweepProgress = '';
+    renderAll(false);
+  }
+}
+
+async function refreshAllSessions() {
+  const usable = manageableSessions();
+  if (!usable.length || globalBusy) return;
+  globalBusy = true; updateControls();
+  try {
+    if (isPoolMode()) {
+      const bleTotal = bleSessions().length;
+      setMessage(`正在以 ${POOL_CONCURRENCY} 路轮询池批量刷新全部 ${bleTotal} 台蓝牙 M5 与对应戒指电量…`);
+      const { ok, total } = await runPoolSweep({ alsoConfig: true, autoProbeRing: true, triggerRingProbe: true, showProgress: true });
+      setMessage(`全量轮询完成：${ok}/${total} 台蓝牙 M5 已更新（新触发的戒指电量探测将在下一轮自动同步）。`, ok === 0 && total > 0);
+    } else {
+      setMessage(`正在并发刷新 ${usable.length} 台 M5 的状态、电量与对应戒指电量…`);
+      const results = await Promise.allSettled(usable.map(async s => {
+        if (s.busy) return;
+        s.busy = true;
+        try {
+          const st = await readStatusAndConfig(s, s.client, { alsoConfig: !dirty || s.key !== selectedKey });
+          if (st && st.state === 'idle' && (st.ring_bat || st.ring_battery) && s.config?.ring_id) {
+            await s.client.call('ring.battery').catch(() => {});
+            await readStatusAndConfig(s, s.client);
+          }
+        } finally {
+          s.busy = false;
+        }
+      }));
+      const ok = results.filter(r => r.status === 'fulfilled').length;
+      setMessage(`已刷新 ${ok}/${usable.length} 台 M5；支持自动探测的板子将在数秒内同步最新戒指电量。`);
+      setTimeout(() => { if (!isPoolMode()) pollLiveSessions(); }, 2800);
+    }
   } finally {
     globalBusy = false;
     renderAll(false);
+    scheduleNextPoll();
   }
 }
 
 async function runOnSelected(action) {
   const s = getSelectedSession();
-  if (!s || !s.connected || s.busy || globalBusy) return;
+  if (!s || !canActOnSession(s) || s.busy) return;
   s.busy = true; renderAll(false);
   try { await action(s); }
   catch (error) { setMessage(error.message || String(error), true); }
@@ -732,7 +1069,7 @@ async function runOnSelected(action) {
 
 async function pickSensor(role) {
   const s = getSelectedSession();
-  if (!s || !s.connected) return;
+  if (!s || !canActOnSession(s)) return;
   setMessage(role === 'polar' ? '请在浏览器蓝牙弹窗中选择 Polar H10…' : '请在浏览器蓝牙弹窗中选择 R1 戒指（RR_ 开头）…');
   try {
     const picked = await pickNearbySensorId(role);
@@ -747,24 +1084,42 @@ async function pickSensor(role) {
   }
 }
 
-async function pollSingleSession(session) {
-  if (!session.connected || session.busy || globalBusy) return;
+async function pollSingleLiveSession(session) {
+  if (!session.connected || !session.client || session.busy) return;
   session.busy = true;
   try {
-    await refreshSessionStatus(session);
+    await readStatusAndConfig(session, session.client);
   } catch {
-    // Transport already marks disconnected on fatal loss.
+    // Transport handles fatal disconnect.
   } finally {
     session.busy = false;
     renderAll(false);
   }
 }
 
-async function pollAllSessions() {
-  if (globalBusy) return;
-  const list = connectedSessions().filter(s => !s.busy);
+async function pollLiveSessions() {
+  if (globalBusy || isPoolMode()) return;
+  const list = liveConnectedSessions().filter(s => !s.busy);
   if (!list.length) return;
-  await Promise.allSettled(list.map(s => pollSingleSession(s)));
+  await Promise.allSettled(list.map(s => pollSingleLiveSession(s)));
+}
+
+function scheduleNextPoll() {
+  if (pollTimer) clearTimeout(pollTimer);
+  const wait = isPoolMode() ? POOL_POLL_MS : LIVE_POLL_MS;
+  pollTimer = setTimeout(async () => {
+    try {
+      if (!globalBusy) {
+        if (isPoolMode()) {
+          if (bleSessions().length > 0) await runPoolSweep({ alsoConfig: false, autoProbeRing: true, showProgress: true });
+        } else {
+          await pollLiveSessions();
+        }
+      }
+    } finally {
+      scheduleNextPoll();
+    }
+  }, wait);
 }
 
 $('connect-ble')?.addEventListener('click', addBleCapsule);
@@ -777,7 +1132,7 @@ $('identify')?.addEventListener('click', () => { const s = getSelectedSession();
 $('check-ring-battery')?.addEventListener('click', () => { const s = getSelectedSession(); if (s) probeRingForSession(s); });
 
 $('check-battery')?.addEventListener('click', () => runOnSelected(async s => {
-  await refreshSessionStatus(s);
+  await withSessionClient(s, client => readStatusAndConfig(s, client), { priority: true });
   const batt = estimateBattery(s.status?.battery);
   if (batt.valid) {
     setMessage(`${capsuleIdOf(s).id} 电量：约 ${batt.percent}%（${(batt.millivolts / 1000).toFixed(3)} V），预计续航约 ${batt.runtimeMin} 分钟（${batt.label}）。`,
@@ -789,7 +1144,7 @@ $('check-battery')?.addEventListener('click', () => runOnSelected(async s => {
 
 $('reload')?.addEventListener('click', () => runOnSelected(async s => {
   if (dirty && !confirm('重新读取会放弃尚未保存的修改，继续吗？')) return;
-  await refreshSessionStatus(s, { alsoConfig: true });
+  await withSessionClient(s, client => readStatusAndConfig(s, client, { alsoConfig: true }), { priority: true });
   dirty = false;
   renderAll(true);
   setMessage(`已重新读取 ${capsuleIdOf(s).displayName} 的状态、电量与配置。`);
@@ -813,25 +1168,35 @@ $('config-form')?.addEventListener('submit', event => {
       polar_id: $('polar-id').value,
       ring_id: $('ring-id').value,
     });
-    // Firmware's atomic lease closes the race with a physical capture button.
-    await refreshSessionStatus(s);
-    if (isSessionLocked(s)) throw new Error('M5 正在采集或保存数据，不能修改编号。');
-    setMessage(`正在保存到 ${capsuleIdOf(s).id} 并读回确认…`);
-    const saved = await s.client.call('config.set', validated);
-    const verified = await s.client.call('config.get');
-    const expected = { ...validated, revision: validated.revision + 1 };
-    if (JSON.stringify(validateConfig(saved)) !== JSON.stringify(validateConfig(verified)) ||
-        JSON.stringify(validateConfig(verified)) !== JSON.stringify(expected)) {
-      throw new Error('保存后的配置发生变化，请重新读取确认。');
-    }
-    s.config = validateConfig(verified);
+    setMessage(`正在向 ${capsuleIdOf(s).id} 保存并读回确认…`);
+    const verified = await withSessionClient(s, async client => {
+      // Firmware's atomic lease closes the race with a physical capture button.
+      await readStatusAndConfig(s, client);
+      if (isSessionLocked(s)) throw new Error('M5 正在采集或保存数据，不能修改编号。');
+      const saved = await client.call('config.set', validated);
+      const readBack = await client.call('config.get');
+      const expected = { ...validated, revision: validated.revision + 1 };
+      if (JSON.stringify(validateConfig(saved)) !== JSON.stringify(validateConfig(readBack)) ||
+          JSON.stringify(validateConfig(readBack)) !== JSON.stringify(expected)) {
+        throw new Error('保存后的配置发生变化，请重新读取确认。');
+      }
+      if ((s.status?.ring_bat || s.status?.ring_battery) && validated.ring_id && s.status.state === 'idle') {
+        await client.call('ring.battery').catch(() => {});
+      }
+      return validateConfig(readBack);
+    }, { priority: true });
+    s.config = verified;
     if (s.localRingBattery && s.localRingBattery.ringId !== s.config.ring_id) s.localRingBattery = null;
     dirty = false;
     renderAll(true);
     setMessage(`已保存到 ${capsuleIdOf(s).displayName}，并读回确认。默认设备编号已更新。`);
     if ((s.status?.ring_bat || s.status?.ring_battery) && s.config.ring_id && s.status.state === 'idle') {
-      s.client.call('ring.battery').catch(() => {});
-      setTimeout(() => { if (s.connected && !s.busy) pollSingleSession(s); }, 2200);
+      setTimeout(() => {
+        if (sessions.has(s.key) && !s.busy) {
+          if (isPoolMode() && s.kind === 'ble') syncPooledBleSession(s, { autoProbeRing: false }).catch(() => {});
+          else pollSingleLiveSession(s);
+        }
+      }, 3500);
     }
   });
 });
@@ -848,5 +1213,5 @@ if ('serviceWorker' in navigator && globalThis.isSecureContext) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 
-setInterval(() => { pollAllSessions(); }, 5000);
 renderAll(true);
+scheduleNextPoll();

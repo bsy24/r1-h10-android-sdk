@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID, estimateBattery, extractSensorId, captureErrorMessage, formatCapsuleId, parseRingBattery } from '../protocol.js';
+import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID, estimateBattery, extractSensorId, captureErrorMessage, formatCapsuleId, parseRingBattery, runBoundedPool } from '../protocol.js';
 import { BleTransport, SerialTransport } from '../transport.js';
 
 const fixture = () => ({ revision: 3, polar_id: 'abcd1234', ring_id: 'R1-a001' });
@@ -202,4 +202,37 @@ test('parses M5 compact ring_bat snapshots and browser direct fallback cleanly',
   const mismatch = parseRingBattery({ state: 'idle' }, { ringId: 'R002', percent: 50, updatedAt: Date.now() }, 'R001');
   assert.equal(mismatch.valid, false);
   assert.equal(mismatch.state, 'unsupported');
+});
+
+test('runBoundedPool processes 13+ M5 devices without exceeding concurrency limit', async () => {
+  const items = Array.from({ length: 13 }, (_, i) => `M5-${i + 1}`);
+  let active = 0, maxActive = 0;
+  const results = await runBoundedPool(items, 4, async (item, idx) => {
+    maxActive = Math.max(maxActive, ++active);
+    await new Promise(r => setTimeout(r, 6 + (idx % 3) * 4));
+    --active;
+    if (idx === 5) throw new Error('simulated timeout');
+    return `${item}:ok`;
+  });
+  assert.equal(results.length, 13);
+  assert.ok(maxActive <= 4, `expected maxActive <= 4, got ${maxActive}`);
+  assert.equal(maxActive, 4);
+  assert.equal(results[5].status, 'rejected');
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 12);
+  assert.equal(results[12].value, 'M5-13:ok');
+});
+
+test('BleTransport silent close releases GATT without triggering unexpected disconnect callback', async () => {
+  let disconnectCalls = 0;
+  let gattDisconnected = false;
+  const transport = new BleTransport(() => { disconnectCalls++; });
+  transport.closed = false;
+  transport.device = {
+    removeEventListener() {},
+    gatt: { disconnect() { gattDisconnected = true; } },
+  };
+  await transport.close(true);
+  assert.equal(gattDisconnected, true);
+  assert.equal(transport.closed, true);
+  assert.equal(disconnectCalls, 0);
 });

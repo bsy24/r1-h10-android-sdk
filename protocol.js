@@ -282,6 +282,25 @@ export class RpcClient {
   }
 }
 
+export async function runBoundedPool(items, concurrency, worker) {
+  const list = Array.from(items);
+  const limit = Math.max(1, Math.min(Number(concurrency) || 1, list.length || 1));
+  const results = new Array(list.length);
+  let cursor = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (cursor < list.length) {
+      const idx = cursor++;
+      try {
+        results[idx] = { status: 'fulfilled', value: await worker(list[idx], idx) };
+      } catch (reason) {
+        results[idx] = { status: 'rejected', reason };
+      }
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 export class LineDecoder {
   constructor(onLine, max = 2048) { this.onLine = onLine; this.max = max; this.line = ''; this.discard = false; this.decoder = new TextDecoder(); }
   push(bytes) {

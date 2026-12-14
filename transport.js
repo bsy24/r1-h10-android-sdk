@@ -53,6 +53,12 @@ export async function readRingBatteryDirect(ringId = '') {
   }
 }
 
+export async function pickCapsuleDevice() {
+  if (!globalThis.isSecureContext) throw new Error('蓝牙需要 HTTPS 或 localhost 安全页面。');
+  if (!navigator.bluetooth) throw new Error('此浏览器不支持 Web Bluetooth，请使用 Windows/安卓 Chrome；PC 也可用 USB。');
+  return navigator.bluetooth.requestDevice({ filters: [{ services: [UUID.service] }] });
+}
+
 export class BleTransport {
   constructor(onDisconnect = () => {}, existingDevice = null) {
     this.onDisconnect = onDisconnect;
@@ -71,16 +77,25 @@ export class BleTransport {
       this.onDisconnect();
     };
     this.device.addEventListener('gattserverdisconnected', this.lost);
-    try {
-      const server = await this.device.gatt.connect();
-      const service = await server.getPrimaryService(UUID.service);
-      this.command = await service.getCharacteristic(UUID.command);
-      this.response = await service.getCharacteristic(UUID.response);
-      this.closed = false;
-      // Clear a partial command from a previously interrupted client.
-      await this.command.writeValueWithResponse(new Uint8Array([10]));
-      return this.device.name || 'Capsule';
-    } catch (error) { await this.close(); throw error; }
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const server = await this.device.gatt.connect();
+        const service = await server.getPrimaryService(UUID.service);
+        this.command = await service.getCharacteristic(UUID.command);
+        this.response = await service.getCharacteristic(UUID.response);
+        this.closed = false;
+        // Clear a partial command from a previously interrupted client.
+        await this.command.writeValueWithResponse(new Uint8Array([10]));
+        return this.device.name || 'Capsule';
+      } catch (error) {
+        lastError = error;
+        try { this.device.gatt?.disconnect(); } catch {}
+        if (attempt === 0) await delay(260);
+      }
+    }
+    await this.close(true);
+    throw lastError;
   }
   async exchange(bytes, id) {
     if (this.closed) throw new Error('M5 已断开连接。');
@@ -113,11 +128,11 @@ export class BleTransport {
       throw error;
     }
   }
-  async close() {
+  async close(silent = false) {
     this.closed = true;
     this.device?.removeEventListener('gattserverdisconnected', this.lost);
-    this.device?.gatt?.disconnect();
-    this.onDisconnect();
+    try { this.device?.gatt?.disconnect(); } catch {}
+    if (!silent) this.onDisconnect();
   }
 }
 

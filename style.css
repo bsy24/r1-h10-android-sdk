@@ -51,6 +51,8 @@ button:focus-visible,input:focus,select:focus{outline:3px solid #b5d8be;outline-
 .cell-sub{font-size:11px;color:var(--muted);margin-top:3px;line-height:1.4}
 .chip{display:inline-flex;align-items:center;font-size:10px;font-weight:700;padding:2px 6px;border-radius:999px;background:#eaf0ec;color:#355348;white-space:nowrap}
 .chip.selected{background:var(--green);color:#fff}
+.chip.pooled{background:#dceee1;color:#1f5b3c}
+.chip.syncing{background:#e1ecf7;color:#1d4e89}
 .chip.legacy{background:#f8ecd3;color:#82540d}
 .chip.offline{background:#f5dfde;color:#9c221d}
 .batt-pill{display:inline-flex;align-items:center;font-size:12px;font-weight:700;padding:3px 8px;border-radius:999px;white-space:nowrap}

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#173b34">
-  <title>Capsule 设备管理 · 电脑版</title>
+  <title>Capsule 多设备管理 · 电脑版</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
@@ -17,27 +17,106 @@
       <span id="connection" class="badge">未连接</span>
     </div>
   </header>
-  <section class="intro"><p class="eyebrow">随身采集 · 电脑管理台</p><h1>准备好，再出发。</h1><p>通过蓝牙或 USB 连接 Capsule，查看电量与预计续航，并设置下一次使用的 Polar 胸带和 R1 戒指编号。</p></section>
-  <section class="panel connect-panel">
-    <div><h2 id="device-name">连接你的 Capsule</h2><p id="compatibility">Windows / macOS Chrome / Edge 支持蓝牙和 USB 连接；手机请切换至手机专版。</p></div>
-    <div class="actions"><button id="connect-ble" class="primary">蓝牙连接</button><button id="connect-usb">USB 连接</button><button id="disconnect" hidden>断开</button></div>
+
+  <section class="intro">
+    <p class="eyebrow">随身采集 · 多机电脑管理台</p>
+    <h1>多台 M5 一屏掌控，单机配对依然顺手。</h1>
+    <p>通过蓝牙同时连接多台 M5 Capsule，在总览表里实时查看每台 M5 的完整 12 位编号、M5 电量与对应戒指电量；点击表格中的任意 M5，即可单独指定其匹配的 Polar H10 和 R1 戒指。</p>
   </section>
-  <div id="message" role="status" aria-live="polite">尚未读取设备。这里显示的内容以 M5 实际返回为准。</div>
-  <section class="metrics" aria-label="设备状态">
+
+  <section class="panel connect-panel">
+    <div>
+      <h2>连接与多机控制</h2>
+      <p id="compatibility">点击「蓝牙添加 M5」可逐台加入并全部保持同时连接（受浏览器蓝牙安全机制限制，首次需每台各选一次；已授权设备可点「一键重连已授权」并发连回）。PC 端也可叠加 USB 连接。</p>
+    </div>
+    <div class="actions">
+      <button id="connect-ble" type="button" class="primary">蓝牙添加 M5</button>
+      <button id="connect-all-ble" type="button" hidden>一键重连已授权</button>
+      <button id="connect-usb" type="button">USB 添加 M5</button>
+      <button id="refresh-all" type="button" disabled>全部刷新</button>
+      <button id="disconnect-all" type="button" hidden>全部断开</button>
+    </div>
+  </section>
+
+  <div id="message" role="status" aria-live="polite">尚未连接设备。点击「蓝牙添加 M5」添加第一台或多台 Capsule，所有已连设备将在下方表格汇总。</div>
+
+  <section class="panel fleet-panel" id="fleet-panel" aria-label="已连接 M5 与戒指电量总览表">
+    <div class="section-heading">
+      <div>
+        <h2>已连接 M5 与对应戒指电量总览</h2>
+        <p id="fleet-summary">当前已连接 0 台 M5。点击任意行可切换下方单机详情与 Polar / 戒指配对目标。</p>
+      </div>
+      <span id="fleet-count" class="badge">0 台在线</span>
+    </div>
+    <div class="table-wrap">
+      <table class="fleet-table" id="fleet-table">
+        <thead>
+          <tr>
+            <th>M5 完整编号（12位）</th>
+            <th>M5 电量 / 续航</th>
+            <th>匹配 Polar</th>
+            <th>匹配戒指</th>
+            <th>对应戒指电量</th>
+            <th>状态 / SD</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="fleet-tbody">
+          <tr class="empty-row"><td colspan="7">尚未连接 M5。点击上方「蓝牙添加 M5」加入设备后，将在此同时展示所有 M5 与对应戒指的电量。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="selected-banner panel" id="selected-banner">
+    <div>
+      <p class="eyebrow">当前选中单机</p>
+      <h2 id="device-name">请先连接并选中一台 Capsule</h2>
+      <p id="selected-id-meta" class="meta-line">连接 M5 后显示完整 12 位编号、连接通道与单机操作。</p>
+    </div>
+    <div class="actions">
+      <button id="identify" type="button" disabled>让此 M5 响一声</button>
+      <button id="disconnect" type="button" hidden>断开此台</button>
+    </div>
+  </section>
+
+  <section class="metrics" aria-label="当前选中设备状态">
     <article class="panel" id="battery-card">
-      <div class="card-head"><p class="eyebrow">电池与续航</p><span id="battery-badge" class="battery-badge unknown">未读取</span></div>
+      <div class="card-head"><p class="eyebrow">M5 电池与续航</p><span id="battery-badge" class="battery-badge unknown">未读取</span></div>
       <div class="metric" id="battery">—</div>
       <div class="battery-track" aria-hidden="true"><div id="battery-bar" class="battery-fill unknown"></div></div>
       <p id="battery-runtime" class="runtime-line">连接后估算可录时长</p>
       <p id="voltage">连接后读取电压</p>
       <small id="battery-advice">按 250 mAh / 125 mA 估算可连续采集时长，充电时读数可能偏高。</small>
-      <div class="card-actions"><button id="check-battery" type="button" disabled>刷新电量</button></div>
+      <div class="card-actions"><button id="check-battery" type="button" disabled>刷新 M5 电量</button></div>
     </article>
-    <article class="panel"><p class="eyebrow">存储卡</p><div class="metric small" id="storage">—</div><p>用于保存五路原始数据与对时锚点</p></article>
-    <article class="panel"><p class="eyebrow">设备状态</p><div class="metric small" id="capture-state">—</div><p id="firmware">固件版本尚未读取</p><p id="capture-detail" class="capture-detail" hidden></p></article>
+
+    <article class="panel" id="ring-battery-card">
+      <div class="card-head"><p class="eyebrow">对应戒指电量</p><span id="ring-battery-badge" class="battery-badge unknown">未读取</span></div>
+      <div class="metric" id="ring-battery">—</div>
+      <div class="battery-track" aria-hidden="true"><div id="ring-battery-bar" class="battery-fill unknown"></div></div>
+      <p id="ring-battery-target" class="runtime-line">尚未指定戒指</p>
+      <p id="ring-battery-detail">0.3.9+ 固件由 M5 自动探测上报；旧固件可点下方按钮网页直读。</p>
+      <div class="card-actions"><button id="check-ring-battery" type="button" disabled>刷新戒指电量</button></div>
+    </article>
+
+    <article class="panel">
+      <p class="eyebrow">存储卡与设备状态</p>
+      <div class="metric small" id="capture-state">—</div>
+      <p class="runtime-line">SD 卡：<span id="storage">—</span></p>
+      <p id="firmware">固件版本尚未读取</p>
+      <p id="capture-detail" class="capture-detail" hidden></p>
+    </article>
   </section>
-  <section class="panel">
-    <div class="section-heading"><div><h2>默认连接设备</h2><p>配置保存在 M5 中，断电后保留。连接传感器与 5 次短按采集由 M5 按钮控制。</p></div><button id="reload" disabled>重新读取</button></div>
+
+  <section class="panel" id="config-section">
+    <div class="section-heading">
+      <div>
+        <h2 id="config-title">指定单台 M5 的 Polar 与戒指编号</h2>
+        <p>配置仅写入当前选中的 M5，断电后保留。连接传感器与 5 次短按采集由 M5 开机键（WAKE）控制。</p>
+      </div>
+      <button id="reload" type="button" disabled>重新读取</button>
+    </div>
     <form id="config-form">
       <div class="device-grid">
         <fieldset disabled id="polar-fields"><legend><span class="dot polar"></span>Polar H10 <small id="polar-state">未读取</small></legend>
@@ -52,10 +131,11 @@
         </fieldset>
       </div>
       <p id="lock-notice" class="hint" role="status" hidden>采集进行中，设备编号已锁定。结束并保存数据后可修改。</p>
-      <div class="form-footer"><span id="revision">尚未读取配置</span><button id="save" type="submit" class="primary" disabled>保存到 M5</button></div>
+      <div class="form-footer"><span id="revision">尚未读取配置</span><button id="save" type="submit" class="primary" disabled>保存到此 M5</button></div>
     </form>
   </section>
-  <footer><span id="firmware-mode">Capsule 设备管理台 · PC / 手机通用</span><button id="identify" disabled>让 M5 响一声</button></footer>
+
+  <footer><span id="firmware-mode">Capsule 多设备管理台 · PC / 手机通用</span><span class="footer-note">提示：表格中可随时切换 M5 单独编辑配对</span></footer>
 </main>
 <script type="module" src="app.js"></script>
 </body></html>

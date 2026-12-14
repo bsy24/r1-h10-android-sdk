@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID, estimateBattery, extractSensorId, captureErrorMessage } from '../protocol.js';
+import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID, estimateBattery, extractSensorId, captureErrorMessage, formatCapsuleId, parseRingBattery } from '../protocol.js';
 import { BleTransport, SerialTransport } from '../transport.js';
 
 const fixture = () => ({ revision: 3, polar_id: 'abcd1234', ring_id: 'R1-a001' });
@@ -148,4 +148,58 @@ test('extracts Polar H10 and RR_ ring IDs from BLE advertisement names', () => {
   assert.equal(extractSensorId('ring', 'OtherDevice'), null);
   assert.match(captureErrorMessage('low_battery'), /3\.40 V/);
   assert.match(captureErrorMessage('battery_critical'), /极低/);
+  assert.match(captureErrorMessage('complete_with_gaps'), /ring_gaps\.csv/);
+});
+
+test('formats full 12-char M5 IDs and flags legacy 6-char firmware names', () => {
+  const full = formatCapsuleId('Capsule-a1b2c3d4e5f6');
+  assert.equal(full.id, 'A1B2C3D4E5F6');
+  assert.equal(full.colonId, 'A1:B2:C3:D4:E5:F6');
+  assert.equal(full.full, true);
+  assert.equal(full.displayName, 'Capsule-A1B2C3D4E5F6');
+
+  const legacy = formatCapsuleId('Capsule-A1B2C3');
+  assert.equal(legacy.id, 'A1B2C3');
+  assert.equal(legacy.full, false);
+
+  const custom = formatCapsuleId('Capsule-TEST');
+  assert.equal(custom.id, 'TEST');
+  assert.equal(custom.full, false);
+});
+
+test('parses M5 compact ring_bat snapshots and browser direct fallback cleanly', () => {
+  const ok = parseRingBattery({ ring_bat: { p: 82, a: 4, s: 'ok' } }, null, 'R001');
+  assert.equal(ok.supported, true);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.percent, 82);
+  assert.equal(ok.tone, 'ok');
+  assert.equal(ok.label, '82%');
+  assert.equal(ok.detail, '刚刚');
+
+  const low = parseRingBattery({ ring_bat: { p: 15, a: 75, s: 'ok' } }, null, 'R001');
+  assert.equal(low.tone, 'low');
+  assert.equal(low.detail, '1分前');
+
+  const busy = parseRingBattery({ ring_bat: { p: null, a: null, s: 'busy' } }, null, 'R001');
+  assert.equal(busy.state, 'busy');
+  assert.equal(busy.valid, false);
+  assert.match(busy.label, /检测中/);
+
+  const miss = parseRingBattery({ ring_bat: { p: null, a: null, s: 'miss' } }, null, 'R001');
+  assert.equal(miss.state, 'miss');
+  assert.match(miss.label, /未扫到/);
+
+  const empty = parseRingBattery({ ring_bat: { p: 80, a: 2, s: 'ok' } }, null, '');
+  assert.equal(empty.state, 'empty');
+  assert.equal(empty.valid, false);
+
+  const fallback = parseRingBattery({ state: 'idle' }, { ringId: 'R002', percent: 50, updatedAt: Date.now() }, 'R002');
+  assert.equal(fallback.supported, false);
+  assert.equal(fallback.valid, true);
+  assert.equal(fallback.percent, 50);
+  assert.equal(fallback.source, 'web');
+
+  const mismatch = parseRingBattery({ state: 'idle' }, { ringId: 'R002', percent: 50, updatedAt: Date.now() }, 'R001');
+  assert.equal(mismatch.valid, false);
+  assert.equal(mismatch.state, 'unsupported');
 });

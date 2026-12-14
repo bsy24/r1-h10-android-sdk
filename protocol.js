@@ -3,6 +3,10 @@ export const UUID = Object.freeze({
   command: 'e0b00002-7a7b-4e84-a71e-313e76b8c001',
   response: 'e0b00003-7a7b-4e84-a71e-313e76b8c001',
 });
+export const BLE_BATTERY = Object.freeze({
+  service: 0x180f,
+  level: 0x2a19,
+});
 export const BATTERY_SPEC = Object.freeze({
   capacityMah: 250,
   captureCurrentMa: 125,
@@ -43,6 +47,114 @@ export function extractSensorId(role, deviceName) {
     return id;
   }
   return null;
+}
+
+export function formatCapsuleId(deviceName) {
+  const raw = typeof deviceName === 'string' ? deviceName.trim() : '';
+  const m12 = /^Capsule-([0-9A-F]{12})$/i.exec(raw);
+  if (m12) {
+    const id = m12[1].toUpperCase();
+    return {
+      id,
+      colonId: id.match(/.{2}/g).join(':'),
+      full: true,
+      displayName: `Capsule-${id}`,
+      raw,
+    };
+  }
+  const m6 = /^Capsule-([0-9A-F]{6})$/i.exec(raw);
+  if (m6) {
+    const id = m6[1].toUpperCase();
+    return {
+      id,
+      colonId: id.match(/.{2}/g).join(':'),
+      full: false,
+      displayName: `Capsule-${id}`,
+      raw,
+    };
+  }
+  const stripped = raw.replace(/^Capsule-/i, '').trim() || raw || '未知';
+  return {
+    id: stripped,
+    colonId: '',
+    full: false,
+    displayName: raw || 'Capsule',
+    raw,
+  };
+}
+
+export function formatAge(ageSec) {
+  if (!Number.isFinite(ageSec) || ageSec < 0) return '';
+  if (ageSec < 10) return '刚刚';
+  if (ageSec < 60) return `${Math.round(ageSec)}秒前`;
+  const mins = Math.floor(ageSec / 60);
+  if (mins < 60) return `${mins}分前`;
+  return `${Math.floor(mins / 60)}小时前`;
+}
+
+export function parseRingBattery(status, localFallback = null, configuredRingId = '') {
+  const raw = status?.ring_bat ?? status?.ring_battery ?? null;
+  const ringId = typeof configuredRingId === 'string' ? configuredRingId.trim() : '';
+  if (!ringId) {
+    return {
+      supported: Boolean(raw), valid: false, percent: null, ageSec: null,
+      state: 'empty', tone: 'unknown', label: '未配对戒指', detail: '先指定戒指编号', source: 'none',
+    };
+  }
+  if (raw && typeof raw === 'object') {
+    const pVal = raw.p !== undefined ? raw.p : raw.percent;
+    const aVal = raw.a !== undefined ? raw.a : raw.age_s;
+    const sVal = typeof (raw.s ?? raw.state) === 'string' ? (raw.s ?? raw.state) : 'idle';
+    const percent = Number.isFinite(pVal) && pVal >= 0 && pVal <= 100 ? Math.round(pVal) : null;
+    const ageSec = Number.isFinite(aVal) && aVal >= 0 ? Math.round(aVal) : null;
+    const tone = percent === null ? 'unknown'
+      : percent <= 10 ? 'critical' : percent <= 20 ? 'low' : percent < 40 ? 'warn' : 'ok';
+    if (sVal === 'busy') {
+      return {
+        supported: true, valid: percent !== null, percent, ageSec, state: 'busy', tone,
+        label: percent !== null ? `${percent}%` : '检测中…',
+        detail: percent !== null ? '正在刷新…' : 'M5 探测中…',
+        source: 'm5',
+      };
+    }
+    if (percent !== null) {
+      return {
+        supported: true, valid: true, percent, ageSec, state: 'ok', tone,
+        label: `${percent}%`,
+        detail: formatAge(ageSec) || 'M5 已读取',
+        source: 'm5',
+      };
+    }
+    const stateText = {
+      miss: '未扫到戒指',
+      err: '读取失败',
+      empty: '未配对戒指',
+      idle: '待检测',
+    }[sVal] || '未知';
+    return {
+      supported: true, valid: false, percent: null, ageSec: null, state: sVal, tone: 'unknown',
+      label: stateText,
+      detail: sVal === 'miss' ? '请确认戒指已离开充电盒' : '点击可重试',
+      source: 'm5',
+    };
+  }
+  if (localFallback && localFallback.ringId === ringId && Number.isFinite(localFallback.percent)) {
+    const percent = Math.max(0, Math.min(100, Math.round(localFallback.percent)));
+    const ageSec = Math.max(0, Math.round((Date.now() - localFallback.updatedAt) / 1000));
+    const tone = percent <= 10 ? 'critical' : percent <= 20 ? 'low' : percent < 40 ? 'warn' : 'ok';
+    return {
+      supported: false, valid: true, percent, ageSec, state: 'ok', tone,
+      label: `${percent}%`,
+      detail: `网页直读 · ${formatAge(ageSec) || '刚刚'}`,
+      source: 'web',
+    };
+  }
+  return {
+    supported: false, valid: false, percent: null, ageSec: null, state: 'unsupported', tone: 'unknown',
+    label: '待网页直读',
+    detail: '旧固件不支持自动上报',
+    source: 'none',
+  };
 }
 
 export function estimateBattery(battery) {
@@ -108,6 +220,7 @@ const captureErrors = {
   stream_stalled: '采集中某路数据停流超时，已停止并保留 .partial',
   stop_drain_timeout: '停流排空尾包超时，已保留 .partial',
   ring_sequence_gap: '戒指数据包序号中断，已停止并保留 .partial',
+  complete_with_gaps: '本场已保存，但期间存在戒指跳号或补发过期（导出含 ring_gaps.csv）',
   sd_missing: '未检测到 microSD 卡',
   sd_write: 'microSD 卡写入或校验失败',
   user_ended_incomplete: '用户长按中止了本场采集，已保留 .partial',

@@ -1,4 +1,4 @@
-import { UUID, parseResponse, LineDecoder, extractSensorId } from './protocol.js';
+import { UUID, BLE_BATTERY, parseResponse, LineDecoder, extractSensorId } from './protocol.js';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export async function pickNearbySensorId(role) {
@@ -14,13 +14,62 @@ export async function pickNearbySensorId(role) {
   return { id, name };
 }
 
+export async function listAuthorizedCapsules() {
+  if (!globalThis.isSecureContext || !navigator.bluetooth || typeof navigator.bluetooth.getDevices !== 'function') {
+    return [];
+  }
+  try {
+    const devices = await navigator.bluetooth.getDevices();
+    return devices.filter(d => !d.name || /^Capsule-/i.test(d.name));
+  } catch {
+    return [];
+  }
+}
+
+export async function readRingBatteryDirect(ringId = '') {
+  if (!globalThis.isSecureContext) throw new Error('蓝牙读取戒指电量需要 HTTPS 或 localhost 安全页面。');
+  if (!navigator.bluetooth) throw new Error('当前浏览器不支持 Web Bluetooth。');
+  const trimmed = typeof ringId === 'string' ? ringId.trim() : '';
+  const filters = trimmed ? [{ name: `RR_${trimmed}` }] : [{ namePrefix: 'RR_' }];
+  const device = await navigator.bluetooth.requestDevice({
+    filters,
+    optionalServices: [BLE_BATTERY.service],
+  });
+  let server = null;
+  try {
+    server = await device.gatt.connect();
+    const service = await server.getPrimaryService(BLE_BATTERY.service);
+    const char = await service.getCharacteristic(BLE_BATTERY.level);
+    const value = await char.readValue();
+    if (!value || value.byteLength < 1) throw new Error('戒指未返回有效电量字节。');
+    const percent = value.getUint8(0);
+    if (percent > 100) throw new Error(`戒指返回异常电量值：${percent}`);
+    const name = device.name || (trimmed ? `RR_${trimmed}` : 'RR_');
+    const parsedId = extractSensorId('ring', name) || trimmed;
+    return { name, ringId: parsedId, percent, updatedAt: Date.now() };
+  } finally {
+    try { server?.disconnect(); } catch {}
+    try { device.gatt?.disconnect(); } catch {}
+  }
+}
+
 export class BleTransport {
-  constructor(onDisconnect = () => {}) { this.onDisconnect = onDisconnect; }
+  constructor(onDisconnect = () => {}, existingDevice = null) {
+    this.onDisconnect = onDisconnect;
+    this.device = existingDevice;
+    this.closed = true;
+  }
   async connect() {
     if (!globalThis.isSecureContext) throw new Error('蓝牙需要 HTTPS 或 localhost 安全页面。');
     if (!navigator.bluetooth) throw new Error('此浏览器不支持 Web Bluetooth，请使用 Windows/安卓 Chrome；PC 也可用 USB。');
-    this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [UUID.service] }] });
-    this.lost = () => { this.closed = true; this.onDisconnect(); };
+    if (!this.device) {
+      this.device = await navigator.bluetooth.requestDevice({ filters: [{ services: [UUID.service] }] });
+    }
+    this.lost = () => {
+      if (this.closed) return;
+      this.closed = true;
+      this.onDisconnect();
+    };
     this.device.addEventListener('gattserverdisconnected', this.lost);
     try {
       const server = await this.device.gatt.connect();

@@ -1,4 +1,4 @@
-const CACHE = 'capsule-manager-v5';
+const CACHE = 'capsule-manager-v6';
 const ASSETS = [
   './', './index.html', './mobile.html', './style.css',
   './app.js', './protocol.js', './transport.js',
@@ -13,6 +13,7 @@ self.addEventListener('activate', event => {
 });
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
+  if (new URL(event.request.url).pathname.startsWith('/api/')) return;
   event.respondWith(
     fetch(event.request).then(response => {
       if (response.ok) {

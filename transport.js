@@ -53,6 +53,58 @@ export async function readRingBatteryDirect(ringId = '') {
   }
 }
 
+export async function probeLocalBleServer() {
+  if (typeof fetch !== 'function') return { available: false, concurrency: 4 };
+  try {
+    const res = await fetch('./api/capabilities', { cache: 'no-store' });
+    if (!res.ok) return { available: false, concurrency: 4 };
+    const data = await res.json();
+    if (data?.ok && data?.local_ble === true) {
+      return { available: true, concurrency: Number(data.concurrency) || 4 };
+    }
+  } catch {}
+  return { available: false, concurrency: 4 };
+}
+
+export async function scanAllLocalCapsules({ timeout = 5.0, probeRings = false } = {}) {
+  const res = await fetch('./api/scan-all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ timeout, probe_rings: Boolean(probeRings) }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.ok) throw new Error(data?.error || '本地一键扫描失败。');
+  return data;
+}
+
+export async function callLocalBleRpc(addr, ops) {
+  const res = await fetch('./api/rpc', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ addr, ops }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.ok || !Array.isArray(data.replies)) {
+    throw new Error(data?.error || '本地蓝牙 RPC 调用失败。');
+  }
+  return data.replies.map((reply, idx) => {
+    const parsed = parseResponse(JSON.stringify(reply), idx + 1);
+    if (!parsed || !('result' in parsed)) throw new Error('M5 响应格式不正确，请检查固件版本。');
+    return parsed.result;
+  });
+}
+
+export async function readRingBatteryLocal(ringId) {
+  const res = await fetch('./api/ring-battery-direct', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ring_id: ringId }),
+  });
+  const data = await res.json();
+  if (!res.ok || !data?.ok) throw new Error(data?.error || '本地直读戒指电量失败。');
+  return data;
+}
+
 export async function pickCapsuleDevice() {
   if (!globalThis.isSecureContext) throw new Error('蓝牙需要 HTTPS 或 localhost 安全页面。');
   if (!navigator.bluetooth) throw new Error('此浏览器不支持 Web Bluetooth，请使用 Windows/安卓 Chrome；PC 也可用 USB。');

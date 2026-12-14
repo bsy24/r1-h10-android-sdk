@@ -337,9 +337,19 @@ def main():
     args = parser.parse_args()
 
     BLE = BleManager(concurrency=args.concurrency)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    url = f"http://{args.host}:{args.port}/"
-    print(f"Capsule 本地一键全扫管理台已启动: {url} (4 路 BLE 并发池)", flush=True)
+    server = None
+    bound_port = args.port
+    for candidate in range(args.port, args.port + 20):
+        try:
+            server = ThreadingHTTPServer((args.host, candidate), Handler)
+            bound_port = candidate
+            break
+        except OSError:
+            continue
+    if server is None:
+        raise RuntimeError(f"无法绑定端口 {args.port}..{args.port + 19}")
+    url = f"http://{args.host}:{bound_port}/"
+    print(f"Capsule 本地一键全扫管理台已启动: {url} ({BLE.concurrency} 路 BLE 并发池)", flush=True)
     if args.open:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

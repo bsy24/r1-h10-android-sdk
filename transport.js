@@ -105,6 +105,34 @@ export async function readRingBatteryLocal(ringId) {
   return data;
 }
 
+export async function loadLocalRoster() {
+  if (typeof fetch !== 'function') return null;
+  try {
+    const res = await fetch('./api/roster', { cache: 'no-store' });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.ok && data?.roster ? data.roster : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveLocalRoster(roster) {
+  if (typeof fetch !== 'function') return null;
+  try {
+    const res = await fetch('./api/roster', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roster }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data?.ok && data?.roster ? data.roster : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function pickCapsuleDevice() {
   if (!globalThis.isSecureContext) throw new Error('蓝牙需要 HTTPS 或 localhost 安全页面。');
   if (!navigator.bluetooth) throw new Error('此浏览器不支持 Web Bluetooth，请使用 Windows/安卓 Chrome；PC 也可用 USB。');

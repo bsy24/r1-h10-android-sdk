@@ -1,3 +1,4 @@
 test-results/
 node_modules/
 __pycache__/
+local_m5_roster.json

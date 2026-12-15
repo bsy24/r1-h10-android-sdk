@@ -2,11 +2,13 @@ import {
   RpcClient, validateConfig, configurationLocked,
   estimateBattery, captureErrorMessage, formatCapsuleId, parseRingBattery,
   formatAge, runBoundedPool,
+  normalizeRoster, getCapsuleSerial, ensureRosterNumber, assignCapsuleSerial, compareByRoster,
 } from './protocol.js';
 import {
   BleTransport, SerialTransport, pickCapsuleDevice, pickNearbySensorId,
   listAuthorizedCapsules, readRingBatteryDirect,
   probeLocalBleServer, scanAllLocalCapsules, callLocalBleRpc, readRingBatteryLocal,
+  loadLocalRoster, saveLocalRoster,
 } from './transport.js';
 
 const $ = id => document.getElementById(id);
@@ -40,6 +42,8 @@ const STAGE_HINTS = {
 };
 
 const sessions = new Map(); // key -> session object
+const ROSTER_STORAGE_KEY = 'capsule_m5_roster_v1';
+let roster = loadRosterFromStorage();
 let selectedKey = null;
 let globalBusy = false;
 let dirty = false;
@@ -79,6 +83,62 @@ const setMessage = (text, error = false) => {
   el.textContent = text;
   el.classList.toggle('error', error);
 };
+
+function loadRosterFromStorage() {
+  try {
+    const raw = globalThis.localStorage?.getItem(ROSTER_STORAGE_KEY);
+    if (raw) return normalizeRoster(JSON.parse(raw));
+  } catch {}
+  return { numbers: {}, excluded: [] };
+}
+
+function persistRoster(syncServer = true) {
+  roster = normalizeRoster(roster);
+  try {
+    globalThis.localStorage?.setItem(ROSTER_STORAGE_KEY, JSON.stringify(roster));
+  } catch {}
+  if (syncServer && localBleAvailable) {
+    saveLocalRoster(roster).catch(() => {});
+  }
+}
+
+function ensureSessionSerial(session) {
+  const idInfo = capsuleIdOf(session);
+  if (!idInfo.full) return;
+  const { roster: next, changed } = ensureRosterNumber(roster, idInfo.id);
+  if (changed) {
+    roster = next;
+    persistRoster(true);
+  }
+}
+
+function serialOf(session) {
+  return getCapsuleSerial(roster, capsuleIdOf(session).id);
+}
+
+function sortedSessions() {
+  return [...sessions.values()].sort((a, b) => compareByRoster(roster, capsuleIdOf(a).id, capsuleIdOf(b).id));
+}
+
+function editSerialForSession(session) {
+  const idInfo = capsuleIdOf(session);
+  const current = serialOf(session);
+  const hint = current.number !== null ? String(current.number) : '';
+  const input = prompt(`设置 ${idInfo.id} 的固定序号（输入 1–9999 的数字；留空表示不编号）：`, hint);
+  if (input === null) return;
+  try {
+    const trimmed = input.trim();
+    roster = assignCapsuleSerial(roster, idInfo.id, trimmed === '' ? null : Number(trimmed));
+    persistRoster(true);
+    const updated = serialOf(session);
+    setMessage(updated.number !== null
+      ? `已将 ${idInfo.id} 固定设为 ${updated.label}，下次打开网页将保持不变并按序号排列。`
+      : `已将 ${idInfo.id} 设为不编号（排在表格末尾）。`);
+    renderAll(false);
+  } catch (error) {
+    setMessage(error.message || String(error), true);
+  }
+}
 
 function bleSessions() {
   return [...sessions.values()].filter(s => s.kind === 'ble');
@@ -157,7 +217,8 @@ function sessionAgeText(session) {
 function renderFleetTable() {
   const tbody = $('fleet-tbody');
   if (!tbody) return;
-  const list = [...sessions.values()];
+  for (const s of sessions.values()) ensureSessionSerial(s);
+  const list = sortedSessions();
   const pool = isPoolMode();
   const hasLocal = localBleSessions().length > 0;
   const usbOnline = usbSessions().filter(s => s.connected).length;
@@ -195,8 +256,8 @@ function renderFleetTable() {
   tbody.textContent = '';
   if (!list.length) {
     const tr = makeEl('tr', 'empty-row');
-    const td = makeEl('td', '', '尚未连接 M5。点击上方「蓝牙添加 M5」加入设备后，将在此同时展示所有 M5 与对应戒指的电量（支持 13+ 台）。');
-    td.colSpan = 7;
+    const td = makeEl('td', '', '尚未连接 M5。点击上方「一键扫描全部 M5」或「蓝牙添加 M5」加入设备后，将按固定序号顺序展示所有 M5 与对应戒指的电量。');
+    td.colSpan = 8;
     tr.appendChild(td);
     tbody.appendChild(tr);
     return;
@@ -204,6 +265,7 @@ function renderFleetTable() {
 
   for (const s of list) {
     const idInfo = capsuleIdOf(s);
+    const serial = serialOf(s);
     const batt = estimateBattery(s.status?.battery);
     const m5Tone = batteryTone(batt);
     const polarId = s.config?.polar_id || '';
@@ -219,6 +281,15 @@ function renderFleetTable() {
       if (event.target.closest('button')) return;
       selectSession(s.key);
     });
+
+    // Col 0: Persistent Serial Number
+    const tdSerial = document.createElement('td');
+    const btnSerial = makeEl('button', `serial-btn${serial.number === null ? ' unnumbered' : ''}`, serial.label);
+    btnSerial.type = 'button';
+    btnSerial.title = '点击修改此 M5 的固定序号（留空设为不编号）';
+    btnSerial.addEventListener('click', () => editSerialForSession(s));
+    tdSerial.appendChild(btnSerial);
+    tr.appendChild(tdSerial);
 
     // Col 1: Full 12-char M5 ID
     const tdId = document.createElement('td');
@@ -435,16 +506,21 @@ function renderSelectedDetail(forceResetInputs = false) {
   }
 
   const idInfo = capsuleIdOf(s);
-  setText('device-name', idInfo.displayName);
+  const serial = serialOf(s);
+  const serialPrefix = serial.number !== null ? `${serial.label} · ` : '';
+  setText('device-name', `${serialPrefix}${idInfo.displayName}`);
   const poolBle = s.kind === 'local-ble' || (isPoolMode() && s.kind === 'ble');
   const channelText = s.kind === 'local-ble' ? '本地一键蓝牙（4路并发池）'
     : (s.kind === 'ble' ? (poolBle ? '蓝牙 BLE（4路轮询池 · 按需直连）' : '蓝牙 BLE') : 'USB 串口');
   const age = sessionAgeText(s);
+  const serialNote = serial.number !== null ? `固定序号 ${serial.label}` : (serial.excluded ? '未编号（备用）' : '未编号');
   const idHint = idInfo.full
-    ? `完整 12 位编号：${idInfo.id}（${idInfo.colonId}）· ${channelText}${age ? ` · 更新 ${age}` : ''}`
-    : `当前固件仅上报 ${idInfo.id.length} 位编号（${idInfo.id}），刷入 0.3.9+ 固件后显示完整 12 位 · ${channelText}`;
+    ? `${serialNote} · 完整 12 位编号：${idInfo.id}（${idInfo.colonId}）· ${channelText}${age ? ` · 更新 ${age}` : ''}`
+    : `${serialNote} · 当前固件仅上报 ${idInfo.id.length} 位编号（${idInfo.id}），刷入 0.3.9+ 固件后显示完整 12 位 · ${channelText}`;
   setText('selected-id-meta', idHint);
-  setText('config-title', `为 ${idInfo.id} 指定 Polar 与戒指编号`);
+  setText('config-title', serial.number !== null
+    ? `为 ${serial.label}（${idInfo.id}）指定 Polar 与戒指编号`
+    : `为 ${idInfo.id} 指定 Polar 与戒指编号`);
 
   if (s.status) {
     renderSelectedBattery(s.status.battery);
@@ -839,7 +915,7 @@ async function scanAllLocalM5s({ probeRings = true } = {}) {
       if (!seenKeys.has(s.key)) s.lastError = '本次未扫到广播';
     }
     if (!selectedKey && sessions.size > 0) {
-      selectedKey = [...sessions.values()][0].key;
+      selectedKey = sortedSessions()[0].key;
     }
     const totalFound = (data.capsules || []).length;
     const ringCount = (data.rings || []).length;
@@ -1457,16 +1533,26 @@ if ('serviceWorker' in navigator && globalThis.isSecureContext) {
 renderAll(true);
 scheduleNextPoll();
 
-probeLocalBleServer().then(cap => {
+probeLocalBleServer().then(async cap => {
   if (!cap.available) return;
   localBleAvailable = true;
   localBleConcurrency = cap.concurrency;
+  const serverRoster = await loadLocalRoster();
+  if (serverRoster) {
+    const norm = normalizeRoster(serverRoster);
+    if (Object.keys(norm.numbers).length > 0 || norm.excluded.length > 0) {
+      roster = norm;
+      persistRoster(false);
+    } else if (Object.keys(roster.numbers).length > 0 || roster.excluded.length > 0) {
+      persistRoster(true);
+    }
+  }
   const bleBtn = $('connect-ble');
   if (bleBtn) {
     bleBtn.classList.remove('primary');
     bleBtn.textContent = '蓝牙单选添加';
   }
-  setText('compatibility', `本地一键蓝牙服务已连接（${cap.concurrency} 路并发池，免 Chrome 单选弹窗）：直接点「一键扫描全部 M5」即可一次读齐附近所有 M5 与对应戒指电量。`);
+  setText('compatibility', `本地一键蓝牙服务已连接（${cap.concurrency} 路并发池，免 Chrome 单选弹窗）：直接点「一键扫描全部 M5」即可按固定序号一次读齐附近所有 M5 与对应戒指电量。`);
   if (sessions.size === 0) {
     setMessage('本地一键蓝牙模式已就绪，点击上方「一键扫描全部 M5」即可自动拉取附近全部设备。');
   }

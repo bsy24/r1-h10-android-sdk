@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID, estimateBattery, extractSensorId, captureErrorMessage, formatCapsuleId, parseRingBattery, runBoundedPool } from '../protocol.js';
+import { validateConfig, configurationLocked, encodeRequest, parseResponse, RpcClient, LineDecoder, UUID, estimateBattery, extractSensorId, captureErrorMessage, formatCapsuleId, parseRingBattery, runBoundedPool, normalizeRoster, getCapsuleSerial, ensureRosterNumber, assignCapsuleSerial, compareByRoster } from '../protocol.js';
 import { BleTransport, SerialTransport } from '../transport.js';
 
 const fixture = () => ({ revision: 3, polar_id: 'abcd1234', ring_id: 'R1-a001' });
@@ -235,4 +235,31 @@ test('BleTransport silent close releases GATT without triggering unexpected disc
   assert.equal(gattDisconnected, true);
   assert.equal(transport.closed, true);
   assert.equal(disconnectCalls, 0);
+});
+
+test('roster preserves fixed serial numbers, keeps excluded IDs unnumbered, and sorts ascending', () => {
+  let roster = normalizeRoster({
+    numbers: { 'Capsule-111111111111': 2, '222222222222': 1, '999999999999': 3 },
+    excluded: ['999999999999'],
+  });
+  // Excluded ID must never hold a number
+  assert.equal(getCapsuleSerial(roster, '999999999999').number, null);
+  assert.equal(getCapsuleSerial(roster, '999999999999').excluded, true);
+  assert.equal(ensureRosterNumber(roster, '999999999999').changed, false);
+
+  // Unseen non-excluded ID auto-gets next free integer (#3)
+  const added = ensureRosterNumber(roster, '333333333333');
+  assert.equal(added.changed, true);
+  roster = added.roster;
+  assert.equal(getCapsuleSerial(roster, '333333333333').label, '#3');
+
+  // Strict ascending numeric sort, with excluded ID at the end
+  const ids = ['999999999999', '333333333333', '111111111111', '222222222222'];
+  ids.sort((a, b) => compareByRoster(roster, a, b));
+  assert.deepEqual(ids, ['222222222222', '111111111111', '333333333333', '999999999999']);
+
+  // Swapping serial #1 and #2 keeps both unique
+  roster = assignCapsuleSerial(roster, '111111111111', 1);
+  assert.equal(getCapsuleSerial(roster, '111111111111').number, 1);
+  assert.equal(getCapsuleSerial(roster, '222222222222').number, 2);
 });

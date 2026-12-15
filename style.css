@@ -37,7 +37,9 @@ button:focus-visible,input:focus,select:focus{outline:3px solid #b5d8be;outline-
 /* Multi-M5 Fleet Table */
 .fleet-panel .section-heading{margin-bottom:14px}
 .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid #e4eae4;border-radius:10px}
-.fleet-table{width:100%;border-collapse:collapse;font-size:13px;min-width:740px}
+.fleet-table{width:100%;border-collapse:collapse;font-size:13px;min-width:810px}
+.serial-btn{font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;font-size:13px;font-weight:750;min-width:46px;padding:4px 8px;border-radius:999px;border:1px solid #b9d3c6;background:#eef6f1;color:var(--green);cursor:pointer;text-align:center}
+.serial-btn.unnumbered{border-color:#d8deda;background:#f3f5f3;color:var(--muted);font-weight:600;font-size:11px}
 .fleet-table th{text-align:left;font-size:11px;font-weight:700;letter-spacing:.5px;color:var(--muted);background:#f7f9f5;padding:11px 12px;border-bottom:1px solid #e2e8e2;white-space:nowrap}
 .fleet-table td{padding:11px 12px;border-bottom:1px solid #edf1ed;vertical-align:middle}
 .fleet-table tbody tr:last-child td{border-bottom:none}

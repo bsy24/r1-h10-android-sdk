@@ -282,6 +282,91 @@ export class RpcClient {
   }
 }
 
+export function normalizeRoster(raw) {
+  const numbers = {};
+  const excluded = [];
+  const excludedSet = new Set();
+  if (raw && Array.isArray(raw.excluded)) {
+    for (const item of raw.excluded) {
+      const id = formatCapsuleId(String(item || '')).id.toUpperCase();
+      if (id && id !== '未知' && !excludedSet.has(id)) {
+        excludedSet.add(id);
+        excluded.push(id);
+      }
+    }
+  }
+  if (raw && raw.numbers && typeof raw.numbers === 'object') {
+    for (const [k, v] of Object.entries(raw.numbers)) {
+      const id = formatCapsuleId(k).id.toUpperCase();
+      const num = Number(v);
+      if (id && id !== '未知' && !excludedSet.has(id) && Number.isInteger(num) && num >= 1 && num <= 9999) {
+        numbers[id] = num;
+      }
+    }
+  }
+  return { numbers, excluded };
+}
+
+export function getCapsuleSerial(roster, capsuleNameOrId) {
+  const clean = normalizeRoster(roster);
+  const id = formatCapsuleId(capsuleNameOrId).id.toUpperCase();
+  if (!id || id === '未知') return { id: '', number: null, excluded: false, label: '—' };
+  if (clean.excluded.includes(id)) return { id, number: null, excluded: true, label: '未编号' };
+  if (Number.isInteger(clean.numbers[id])) {
+    return { id, number: clean.numbers[id], excluded: false, label: `#${clean.numbers[id]}` };
+  }
+  return { id, number: null, excluded: false, label: '—' };
+}
+
+export function ensureRosterNumber(roster, capsuleNameOrId) {
+  const clean = normalizeRoster(roster);
+  const id = formatCapsuleId(capsuleNameOrId).id.toUpperCase();
+  if (!id || id === '未知' || clean.excluded.includes(id) || Number.isInteger(clean.numbers[id])) {
+    return { roster: clean, changed: false };
+  }
+  const used = new Set(Object.values(clean.numbers));
+  let next = 1;
+  while (used.has(next)) next++;
+  clean.numbers[id] = next;
+  return { roster: clean, changed: true };
+}
+
+export function assignCapsuleSerial(roster, capsuleNameOrId, nextValue) {
+  const clean = normalizeRoster(roster);
+  const id = formatCapsuleId(capsuleNameOrId).id.toUpperCase();
+  if (!id || id === '未知') return clean;
+  if (nextValue === null || nextValue === '' || nextValue === undefined) {
+    delete clean.numbers[id];
+    if (!clean.excluded.includes(id)) clean.excluded.push(id);
+    return clean;
+  }
+  const num = Number(nextValue);
+  if (!Number.isInteger(num) || num < 1 || num > 9999) {
+    throw new Error('序号应为 1–9999 的整数，留空表示不编号。');
+  }
+  const prevNum = clean.numbers[id];
+  clean.excluded = clean.excluded.filter(x => x !== id);
+  for (const [otherId, otherNum] of Object.entries(clean.numbers)) {
+    if (otherId !== id && otherNum === num) {
+      if (Number.isInteger(prevNum)) clean.numbers[otherId] = prevNum;
+      else delete clean.numbers[otherId];
+      break;
+    }
+  }
+  clean.numbers[id] = num;
+  return clean;
+}
+
+export function compareByRoster(roster, nameOrIdA, nameOrIdB) {
+  const a = getCapsuleSerial(roster, nameOrIdA);
+  const b = getCapsuleSerial(roster, nameOrIdB);
+  const rank = x => (x.number !== null ? 0 : x.excluded ? 2 : 1);
+  const ra = rank(a), rb = rank(b);
+  if (ra !== rb) return ra - rb;
+  if (a.number !== null && b.number !== null && a.number !== b.number) return a.number - b.number;
+  return a.id.localeCompare(b.id);
+}
+
 export async function runBoundedPool(items, concurrency, worker) {
   const list = Array.from(items);
   const limit = Math.max(1, Math.min(Number(concurrency) || 1, list.length || 1));

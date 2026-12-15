@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from bleak import BleakClient, BleakScanner
 
 ROOT = Path(__file__).resolve().parent
+ROSTER_FILE = ROOT / "local_m5_roster.json"
 SVC_UUID = "e0b00001-7a7b-4e84-a71e-313e76b8c001"
 CMD_UUID = "e0b00002-7a7b-4e84-a71e-313e76b8c001"
 RSP_UUID = "e0b00003-7a7b-4e84-a71e-313e76b8c001"
@@ -26,6 +27,49 @@ BATT_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
 
 ALLOWED_OPS = {"status.get", "config.get", "config.set", "ring.battery", "identify", "sd.error"}
 POOL_CONCURRENCY = 4
+ROSTER_LOCK = threading.Lock()
+
+
+def normalize_roster(raw: dict) -> dict:
+    numbers = {}
+    src_nums = raw.get("numbers") if isinstance(raw, dict) else {}
+    if isinstance(src_nums, dict):
+        for k, v in src_nums.items():
+            key = str(k).strip().upper()
+            if key.startswith("CAPSULE-"):
+                key = key[8:]
+            if key and isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 9999:
+                numbers[key] = v
+    excluded = []
+    src_ex = raw.get("excluded") if isinstance(raw, dict) else []
+    if isinstance(src_ex, list):
+        seen = set()
+        for item in src_ex:
+            key = str(item).strip().upper()
+            if key.startswith("CAPSULE-"):
+                key = key[8:]
+            if key and key not in seen:
+                seen.add(key)
+                excluded.append(key)
+                numbers.pop(key, None)
+    return {"numbers": numbers, "excluded": excluded}
+
+
+def load_roster() -> dict:
+    with ROSTER_LOCK:
+        if not ROSTER_FILE.is_file():
+            return {"numbers": {}, "excluded": []}
+        try:
+            return normalize_roster(json.loads(ROSTER_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            return {"numbers": {}, "excluded": []}
+
+
+def save_roster(raw: dict) -> dict:
+    clean = normalize_roster(raw)
+    with ROSTER_LOCK:
+        ROSTER_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return clean
 
 
 class BleManager:
@@ -273,6 +317,9 @@ class Handler(BaseHTTPRequestHandler):
                 "concurrency": BLE.concurrency if BLE else POOL_CONCURRENCY,
             })
             return
+        if path == "/api/roster":
+            self._send_json({"ok": True, "roster": load_roster()})
+            return
 
         rel = "index.html" if path in ("", "/") else path.lstrip("/")
         file_path = (ROOT / rel).resolve()
@@ -321,6 +368,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("请先提供戒指短编号。")
                 res = BLE.submit(BLE.read_ring_battery_direct(ring_id), timeout=30.0)
                 self._send_json(res)
+                return
+            if path == "/api/roster":
+                saved = save_roster(body.get("roster") if isinstance(body.get("roster"), dict) else body)
+                self._send_json({"ok": True, "roster": saved})
                 return
             self._send_json({"ok": False, "error": "Unknown API endpoint"}, status=404)
         except Exception as exc:

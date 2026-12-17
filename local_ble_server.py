@@ -789,6 +789,7 @@ def main():
     parser.add_argument("--local-only", action="store_true", help="Skip team sync for isolated development")
     parser.add_argument("--concurrency", type=int, default=POOL_CONCURRENCY)
     parser.add_argument("--open", action="store_true", help="Open browser automatically")
+    parser.add_argument("--update-on-start", action="store_true", help="Check Git before starting a new workbench")
     args = parser.parse_args()
 
     if args.host not in ("127.0.0.1", "localhost"):
@@ -811,6 +812,12 @@ def main():
                         return
     if server is None:
         raise RuntimeError(f"无法绑定端口 {args.port}..{args.port + 19}")
+    if args.update_on_start:
+        from workbench_update import update_on_start
+        if update_on_start(ROOT):
+            server.server_close()
+            # Let the Windows launcher reload itself, dependencies and all Python modules.
+            sys.exit(10)
     if not args.local_only:
         TEAM = Team()
         TEAM.start()

@@ -1,13 +1,19 @@
 """Local PC BLE companion web server for Capsule multi-device manager.
 
-Serves the static manager UI on http://127.0.0.1:8765 and exposes local-only
+Serves the workbench UI on http://127.0.0.1:8766 and exposes local-only
 REST endpoints powered by bleak so the browser can scan and manage 13+ nearby
 M5 Capsules in one click without Chrome's single-device Bluetooth picker.
 """
 import argparse
 import asyncio
+from contextlib import suppress
+from copy import deepcopy
 import json
 import mimetypes
+import re
+import secrets
+import site
+import sys
 import threading
 import time
 import webbrowser
@@ -17,59 +23,109 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakError
 
 ROOT = Path(__file__).resolve().parent
-ROSTER_FILE = ROOT / "local_m5_roster.json"
+# The local PIO venv supplies bleak, the base Windows interpreter supplies
+# cryptography, requests and pywin32 for the existing Capsule downloader.
+if sys.platform == "win32" and Path(sys.prefix) == ROOT.parent / ".tools/pio":
+    site.addsitedir(str(Path(sys.base_prefix) / "Lib" / "site-packages"))
+from workbench_settings import load_settings as local_settings, save_settings
+from team_sync import Team
+from urllib.request import urlopen
+
+TEAM = None
+PAIRINGS_FILE = ROOT / "local_m5_pairings.json"
 SVC_UUID = "e0b00001-7a7b-4e84-a71e-313e76b8c001"
 CMD_UUID = "e0b00002-7a7b-4e84-a71e-313e76b8c001"
 RSP_UUID = "e0b00003-7a7b-4e84-a71e-313e76b8c001"
 BATT_LEVEL_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 ALLOWED_OPS = {"status.get", "config.get", "config.set", "ring.battery", "identify", "sd.error"}
 POOL_CONCURRENCY = 4
 ROSTER_LOCK = threading.Lock()
 
 
-def normalize_roster(raw: dict) -> dict:
-    numbers = {}
-    src_nums = raw.get("numbers") if isinstance(raw, dict) else {}
-    if isinstance(src_nums, dict):
-        for k, v in src_nums.items():
-            key = str(k).strip().upper()
-            if key.startswith("CAPSULE-"):
-                key = key[8:]
-            if key and isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 9999:
-                numbers[key] = v
-    excluded = []
-    src_ex = raw.get("excluded") if isinstance(raw, dict) else []
-    if isinstance(src_ex, list):
-        seen = set()
-        for item in src_ex:
-            key = str(item).strip().upper()
-            if key.startswith("CAPSULE-"):
-                key = key[8:]
-            if key and key not in seen:
-                seen.add(key)
-                excluded.append(key)
-                numbers.pop(key, None)
-    return {"numbers": numbers, "excluded": excluded}
-
-
-def load_roster() -> dict:
-    with ROSTER_LOCK:
-        if not ROSTER_FILE.is_file():
-            return {"numbers": {}, "excluded": []}
+def ring_addresses():
+    # Some WinRT advertisements lack a scan response. Only reuse addresses
+    # confirmed by this workstation, and check the name again on connection.
+    known = {}
+    for file in (ROOT.parent / ".tools").glob("????-031-verified.json"):
         try:
-            return normalize_roster(json.loads(ROSTER_FILE.read_text(encoding="utf-8")))
-        except Exception:
-            return {"numbers": {}, "excluded": []}
+            record = json.loads(file.read_text(encoding="utf-8"))
+            if record.get("confirmed") and record["name"] == "RR_" + file.name[:4]:
+                known[record["address"].upper()] = record["name"]
+        except (OSError, KeyError, ValueError):
+            continue
+    return known
 
 
-def save_roster(raw: dict) -> dict:
-    clean = normalize_roster(raw)
+async def ring_percent(client):
+    replies = asyncio.Queue()
+    def receive(_, data):
+        if data[:2] == b"\x29\x02":
+            replies.put_nowait(bytes(data))
+    subscribed = False
+    try:
+        await client.start_notify(NUS_TX, receive)
+        subscribed = True
+        await client.write_gatt_char(NUS_RX, b"\x29\x01", response=False)
+        data = await asyncio.wait_for(replies.get(), 5)
+        if (len(data) >= 11 and data[10] == 165 and data[4] <= 100 and (data[5] & 127) <= 2
+                and 2000 < int.from_bytes(data[2:4], "little") < 5000):
+            return data[4]
+    except Exception:
+        if not client.is_connected:
+            raise
+    finally:
+        if subscribed and client.is_connected:
+            with suppress(Exception):
+                await asyncio.wait_for(client.stop_notify(NUS_TX), timeout=2)
+    data = await client.read_gatt_char(BATT_LEVEL_UUID, use_cached=False)
+    if len(data) != 1 or data[0] > 100:
+        raise ValueError("戒指电量无效")
+    return data[0]
+
+
+def pairings():
+    try:
+        pairs = json.loads(PAIRINGS_FILE.read_text(encoding="utf-8"))
+        return pairs if isinstance(pairs, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def load_settings():
+    shared = TEAM and TEAM.snapshot()
+    if shared:
+        return shared
+    data = dict(local_settings(), pairings=pairings())
+    if TEAM:
+        data["sync"] = dict(sequence=0, pending=0, error=TEAM.error)
+    return data
+
+
+def remember(name, config):
     with ROSTER_LOCK:
-        ROSTER_FILE.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return clean
+        pairs = pairings()
+        board = name.removeprefix("Capsule-")
+        if TEAM:
+            TEAM.remember(board, config)
+        if pairs.get(board) != config:
+            pairs[board] = config
+            tmp = PAIRINGS_FILE.with_suffix(".json.tmp")
+            try:
+                tmp.write_text(json.dumps(pairs, indent=2), encoding="utf-8")
+                tmp.replace(PAIRINGS_FILE)
+            except OSError:
+                # A cache failure must not invalidate a verified device write.
+                print("Could not cache pairings", flush=True)
+
+
+def load_roster():
+    return load_settings()["roster"]
 
 
 class BleManager:
@@ -79,6 +135,15 @@ class BleManager:
         self.sem: asyncio.Semaphore | None = None
         self.scan_lock: asyncio.Lock | None = None
         self.device_cache: dict[str, object] = {}  # upper(addr) -> BLEDevice
+        self.nearby = {}
+        self.ring_addresses = ring_addresses()
+        self.scanned = 0
+        self.locks = {}
+        self.jobs = {}
+        self.card_views = {}
+        self.card_progress = {}
+        self.tasks = set()
+        self.seq = secrets.randbelow(0x7fffffff)
         self._ready = threading.Event()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
@@ -87,13 +152,199 @@ class BleManager:
     def _run_loop(self):
         asyncio.set_event_loop(self.loop)
         self.sem = asyncio.Semaphore(self.concurrency)
+        self.batch_slots = asyncio.Semaphore(min(2, self.concurrency))
         self.scan_lock = asyncio.Lock()
         self._ready.set()
         self.loop.run_forever()
 
     def submit(self, coro, timeout: float = 90.0):
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        return future.result(timeout=timeout)
+        try:
+            return future.result(timeout=timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
+
+    def lock(self, name):
+        return self.locks.setdefault(name, asyncio.Lock())
+
+    async def discover(self):
+        started = time.monotonic()
+        async with self.scan_lock:
+            if self.scanned < started:
+                devices = {}
+                def accept(device, adv):
+                    name = (adv.local_name or self.ring_addresses.get(device.address.upper()) or device.name or "").strip()
+                    packet = getattr(device.details, "adv", None)
+                    if name.startswith("RR_") and packet is not None and not packet.is_connectable:
+                        return
+                    if name.startswith(("Capsule-", "RR_")):
+                        devices[name] = device
+                async with BleakScanner(accept):
+                    await asyncio.sleep(3)
+                self.nearby = devices
+                self.scanned = time.monotonic()
+        return list(self.nearby)
+
+    async def find(self, name):
+        if name not in self.nearby or time.monotonic() - self.scanned > 90:
+            await self.discover()
+        if name not in self.nearby:
+            raise LookupError("未发现 " + name)
+        return self.nearby[name]
+
+    async def device(self, name, action, config):
+        if self.lock(name).locked():
+            raise RuntimeError("设备忙")
+        async with self.lock(name):
+            target = await self.find(name)
+            try:
+                async with self.sem, asyncio.timeout(27 if action == "probe" else 16), BleakClient(target, timeout=7) as client:
+                    async def call(op, params=None):
+                        self.seq = (self.seq % 0xfffffffe) + 1
+                        reply = await self._rpc_one(client, self.seq, op, params)
+                        if not reply.get("ok"):
+                            code = reply.get("error")
+                            raise ValueError({"capture_busy": "采集中", "revision_conflict": "配置已变更，请重查",
+                                              "invalid_config": "编号无效"}.get(code, code or "操作失败"))
+                        return reply["result"]
+
+                    await client.write_gatt_char(CMD_UUID, b"\n", response=True)
+                    status = await call("status.get")
+                    if status["name"] != name:
+                        raise ValueError("M5 编号不符")
+                    if action == "probe":
+                        if status["state"] != "idle" or status.get("config_locked", True):
+                            raise ValueError("采集中")
+                        if (await call("config.get"))["ring_id"] != config["ring_id"]:
+                            raise ValueError("配对已更改，请重查 M5")
+                        probe = await call("ring.battery")
+                        if not probe.get("probing") or probe.get("ring_id") != config["ring_id"]:
+                            raise ValueError("戒指查询未启动")
+                        for _ in range(19):
+                            await asyncio.sleep(0.8)
+                            current = await call("status.get")
+                            if current["state"] != "idle":
+                                raise ValueError("采集中")
+                            battery = current.get("ring_bat") or {}
+                            if battery.get("s") == "busy":
+                                continue
+                            if battery.get("s") == "ok" and battery.get("p") is not None and battery.get("a", 99) <= 3:
+                                return {"ok": True, "ringId": config["ring_id"], "percent": battery["p"]}
+                            break
+                        raise LookupError("M5 未读到戒指")
+                    if action == "identify":
+                        await call("identify")
+                    if action == "save":
+                        if status["state"] != "idle" or status.get("config_locked", True):
+                            raise ValueError("采集中，无法修改")
+                        expected = dict(config, revision=config["revision"] + 1)
+                        saved = await call("config.set", config)
+                        status.pop("ring_bat", None)
+                    actual = await call("config.get")
+                    if action == "save" and (saved != expected or actual != expected):
+                        raise ValueError("写入校验不符，请重查")
+                    return {"status": status, "config": actual}
+            except (TimeoutError, OSError):
+                self.nearby.pop(name, None)
+                raise RuntimeError("请重查配置" if action == "save" else "连接超时") from None
+
+    async def snapshot(self):
+        return deepcopy(self.jobs)
+
+    async def start_transfer(self, name, action, session, sport=None, day=None, listing_id=None):
+        from motion_transfer import SESSION, transfer, upload, CACHE, label_for, previous_uploads
+        previous = self.jobs.get(name, {})
+        labels = {}
+        if previous.get("busy") or self.lock(name).locked():
+            raise RuntimeError("设备忙")
+        if action == "list":
+            queue = [None]
+        elif action == "retry":
+            if not isinstance(session, str) or previous.get("retry") != session or not previous.get("label"):
+                raise ValueError("没有待重试的上传")
+            queue = [session]
+            labels[session] = previous["label"]
+        elif action in ("send", "batch"):
+            queue = session if action == "batch" else [session]
+            if (not isinstance(queue, list) or not queue or
+                    any(not isinstance(s, str) or not SESSION.fullmatch(s) for s in queue)
+                    or len(set(queue)) != len(queue)):
+                raise ValueError("采集记录无效或重复")
+            if action == "batch" and (not listing_id or previous.get("id") != listing_id
+                                      or previous.get("action") != "list" or previous.get("error")):
+                raise ValueError("请重新读取采集记录")
+            if sport not in load_settings()["sports"]:
+                raise ValueError("请选择已设置的运动种类")
+            for sid in queue:
+                if sid not in previous.get("sessions", []):
+                    raise ValueError("请先选择采集记录")
+                info = previous["details"][sid]
+                if sid.endswith(".partial") and info.get("calibrations") != 1:
+                    raise ValueError("该片段没有可用的单次校准")
+                if info.get("receipt"):
+                    raise ValueError("该记录已上传")
+                if action == "batch" and info.get("day") and day != info["day"]:
+                    raise ValueError("采集日期不符")
+                labels[sid] = label_for(info, sport, day)
+        else:
+            raise ValueError("操作无效")
+        session = queue[0]
+        job = self.jobs[name] = {"id": secrets.token_hex(8), "busy": True, "text": "连接中", "action": action,
+                                 "label": labels.get(session), "session": session,
+                                 "details": previous.get("details", {}).copy() if session else {},
+                                 "sessions": previous.get("sessions", []) if session else []}
+        if action == "batch":
+            job.update(batch=queue, failures={}, text="排队中")
+
+        def progress(text):
+            job["text"] = text
+
+        async def process(sid):
+            label = labels.get(sid)
+            job.update(session=sid, label=label, text="连接中")
+            try:
+                if action == "retry":
+                    result = await upload(self, CACHE / name / sid, label, progress)
+                else:
+                    result = await transfer(self, name, sid, progress, label)
+                job.update(result)
+                if sid:
+                    job["details"][sid] = dict(job["details"][sid], receipt=result["receipt"])
+                if sid and result["receipt"].get("cleared"):
+                    progress("已上传并清理")
+                elif sid and result["receipt"].get("cleanup_error"):
+                    progress("已上传，清理待确认")
+                else:
+                    progress("已上传" if sid else "已读取")
+            except Exception as exc:
+                error = (str(exc) or "操作超时")[:160]
+                if sid and len(queue) == 1 and job["text"] in ("上传云盘", "校验云端文件"):
+                    job["retry"] = sid
+                if action == "batch":
+                    job["failures"][sid] = error
+                job["error"] = error
+                if action == "list":
+                    details = await asyncio.to_thread(previous_uploads, name)
+                    if details:
+                        job.update(offline=True, details=details, sessions=list(details))
+
+        async def run():
+            try:
+                async with self.lock(name):
+                    if action == "batch":
+                        async with self.batch_slots:
+                            for sid in queue:
+                                await process(sid)
+                    else:
+                        await process(session)
+            finally:
+                job["busy"] = False
+
+        task = asyncio.create_task(run())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return deepcopy(job)
 
     async def _rpc_one(self, client: BleakClient, req_id: int, op: str, params=None):
         msg = {"v": 1, "id": req_id, "op": op}
@@ -102,14 +353,14 @@ class BleManager:
         raw_req = (json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         if len(raw_req) > 385:
             raise ValueError("配置内容过长（超过 384 字节）。")
-        for i in range(0, len(raw_req), 20):
-            await client.write_gatt_char(CMD_UUID, raw_req[i:i + 20], response=True)
-        await asyncio.sleep(0.04)
+        step = max(20, min(180, client.mtu_size - 3))
+        for i in range(0, len(raw_req), step):
+            await client.write_gatt_char(CMD_UUID, raw_req[i:i + step], response=True)
         deadline = time.perf_counter() + 10.0
         read_errors = 0
         while time.perf_counter() < deadline:
             try:
-                data = await client.read_gatt_char(RSP_UUID)
+                data = await client.read_gatt_char(RSP_UUID, use_cached=False)
                 read_errors = 0
                 text = data.decode("utf-8", "replace")
                 reply = json.loads(text)
@@ -123,7 +374,7 @@ class BleManager:
                     raise
                 await asyncio.sleep(0.12)
                 continue
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.035)
         raise TimeoutError(f"M5 响应超时 ({op})")
 
     async def _resolve_device(self, addr: str):
@@ -151,7 +402,8 @@ class BleManager:
         target = await self._resolve_device(addr)
         async with self.sem:
             last_err = None
-            for attempt in range(2):
+            attempts = 1 if any(item["op"] == "config.set" for item in ops) else 2
+            for attempt in range(attempts):
                 try:
                     async with BleakClient(target, timeout=9.0) as client:
                         await client.write_gatt_char(CMD_UUID, b"\n", response=True)
@@ -163,7 +415,7 @@ class BleManager:
                         return replies
                 except Exception as exc:
                     last_err = exc
-                    if attempt == 0:
+                    if attempt + 1 < attempts:
                         await asyncio.sleep(0.25)
             raise last_err
 
@@ -256,31 +508,58 @@ class BleManager:
             "ts": int(time.time() * 1000),
         }
 
-    async def read_ring_battery_direct(self, ring_id: str):
+    async def read_ring_battery_direct(self, ring_id: str, board=None):
         target_name = f"RR_{ring_id.strip()}"
-        async with self.scan_lock:
-            found = await BleakScanner.discover(timeout=5.0, return_adv=True)
-        match = None
-        for addr, (dev, adv) in found.items():
-            name = (dev.name or adv.local_name or "").strip()
-            if name.lower() == target_name.lower():
-                match = (name, addr.upper(), dev)
-                break
-        if not match:
-            raise LookupError(f"未扫描到附近戒指 {target_name}（请确认已离开充电盒）。")
-        name, addr, dev = match
+        async with self.lock(target_name):
+            if not board:
+                try:
+                    return await self._read_ring(target_name, ring_id, None)
+                except (LookupError, BleakError, OSError):
+                    # A stale Windows GATT cache can prevent the first connection.
+                    await asyncio.sleep(0.35)
+                    try:
+                        return await self._read_ring(target_name, ring_id, None, refresh=True)
+                    except TimeoutError as exc:
+                        raise TimeoutError(f"{target_name} 连接超时") from exc
+            name = f"Capsule-{board}"
+            if name in self.nearby and board in load_roster()["numbers"]:
+                try:
+                    return await self.device(name, "probe", {"ring_id": ring_id})
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
+            return await self._read_ring(target_name, ring_id, board)
+
+    async def _read_ring(self, target_name, ring_id, board, refresh=False):
+        if board:
+            dev = await self.find(target_name)
+        else:
+            def matches(device, adv):
+                packet = getattr(device.details, "adv", None)
+                if packet is not None and not packet.is_connectable:
+                    return False
+                return (adv.local_name or self.ring_addresses.get(device.address.upper())
+                        or device.name) == target_name
+            async with self.scan_lock:
+                dev = await BleakScanner.find_device_by_filter(matches, timeout=8)
+            if not dev:
+                raise LookupError("未发现 " + target_name)
+        options = {"address_type": "random", "use_cached_services": not refresh}
         async with self.sem:
-            async with BleakClient(dev, timeout=9.0) as client:
-                val = await client.read_gatt_char(BATT_LEVEL_UUID)
-                if not val or len(val) < 1 or val[0] > 100:
-                    raise ValueError("戒指返回了无效的电量数据。")
-                return {
-                    "ok": True,
-                    "name": name,
-                    "ringId": name[3:].strip() if name.startswith("RR_") else ring_id.strip(),
-                    "percent": int(val[0]),
-                    "updatedAt": int(time.time() * 1000),
-                }
+            client = BleakClient(dev, timeout=12 if board else 14, winrt=options)
+            try:
+                await client.connect()
+                if client.name != target_name:
+                    raise ValueError("戒指编号不符")
+                percent = await ring_percent(client)
+            finally:
+                if client.is_connected:
+                    await client.disconnect()
+            if client.is_connected:
+                raise RuntimeError("戒指连接未释放")
+            return {"ok": True, "name": target_name, "ringId": ring_id.strip(),
+                    "percent": percent, "updatedAt": int(time.time() * 1000)}
 
 
 BLE: BleManager | None = None
@@ -308,20 +587,39 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def hosts(self):
+        return {f"{host}:{self.server.server_port}" for host in ("127.0.0.1", "localhost")}
+
     def do_GET(self):
+        if self.headers.get("Host", "") not in self.hosts():
+            self.send_error(403)
+            return
         path = urlparse(self.path).path
+        if path == "/api/bindings":
+            data = TEAM and TEAM.snapshot(history=True)
+            self._send_json({"ok": True, "history": data["history"] if data else []})
+            return
+        if path == "/api/jobs":
+            self._send_json({"ok": True, "jobs": BLE.submit(BLE.snapshot())})
+            return
         if path == "/api/capabilities":
             self._send_json({
                 "ok": True,
                 "local_ble": True,
+                "workbench": 1,
                 "concurrency": BLE.concurrency if BLE else POOL_CONCURRENCY,
             })
             return
-        if path == "/api/roster":
-            self._send_json({"ok": True, "roster": load_roster()})
+        if path in ("/api/roster", "/api/settings"):
+            self._send_json({"ok": True, **load_settings()})
             return
 
-        rel = "index.html" if path in ("", "/") else path.lstrip("/")
+        rel = "workbench.html" if path in ("", "/", "/index.html") else path.lstrip("/")
+        if rel not in {"workbench.html", "workbench.js", "workbench.css", "preferences.js", "batch.js", "mobile.html",
+                       "style.css", "app.js", "transport.js", "protocol.js", "icon.svg",
+                       "manifest.webmanifest", "sw.js"}:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
         file_path = (ROOT / rel).resolve()
         if not str(file_path).startswith(str(ROOT)) or not file_path.is_file():
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -336,6 +634,7 @@ class Handler(BaseHTTPRequestHandler):
         data = file_path.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", mime or "application/octet-stream")
+        self.send_header("X-Frame-Options", "DENY")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -344,7 +643,37 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            host = self.headers.get("Host", "")
+            if (host not in self.hosts()
+                    or self.headers.get("Origin", f"http://{host}") != f"http://{host}"
+                    or self.headers.get_content_type() != "application/json"):
+                self._send_json({"ok": False, "error": "仅接受本地请求"}, 403)
+                return
             body = self._read_json()
+            if path == "/api/discover":
+                names = BLE.submit(BLE.discover(), timeout=20)
+                self._send_json({"ok": True, "names": names})
+                return
+            if path in ("/api/device", "/api/transfer", "/api/card"):
+                board = str(body.get("board", ""))
+                if not re.fullmatch("[0-9A-F]{12}", board) or board not in load_roster()["numbers"]:
+                    raise ValueError("设备不在清单中")
+                name = "Capsule-" + board
+                action = body.get("action")
+                if path == "/api/card":
+                    from sd_cleanup import manage_card
+                    result = BLE.submit(manage_card(BLE, name, body), timeout=3600 if action == "delete" else 600)
+                elif path == "/api/transfer":
+                    result = {"job": BLE.submit(BLE.start_transfer(name, action, body.get("session"),
+                                                                   body.get("sport"), body.get("day"),
+                                                                   body.get("listing_id")))}
+                elif action in ("check", "save", "identify"):
+                    result = BLE.submit(BLE.device(name, action, body.get("config")), timeout=35)
+                    remember(name, result["config"])
+                else:
+                    raise ValueError("操作无效")
+                self._send_json({"ok": True, **result})
+                return
             if path == "/api/scan-all":
                 res = BLE.submit(
                     BLE.scan_all(
@@ -356,6 +685,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
             if path == "/api/rpc":
+                # Old desktop tabs automatically poll all remembered addresses.
+                # Do not let them consume every BLE slot after a server upgrade.
+                ref = urlparse(self.headers.get("Referer", "")).path
+                if ref in ("/", "/index.html"):
+                    self._send_json({"ok": False, "error": "请刷新工作台"}, 410)
+                    return
                 replies = BLE.submit(
                     BLE.run_rpc_batch(str(body.get("addr") or ""), body.get("ops") or []),
                     timeout=45.0,
@@ -363,31 +698,44 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "replies": replies})
                 return
             if path == "/api/ring-battery-direct":
-                ring_id = str(body.get("ring_id") or "").strip()
-                if not ring_id:
+                ring_id = str(body.get("ring_id") or "").strip().removeprefix("RR_")
+                if not ring_id or len(ring_id.encode("utf-8")) > 32:
                     raise ValueError("请先提供戒指短编号。")
-                res = BLE.submit(BLE.read_ring_battery_direct(ring_id), timeout=30.0)
+                res = BLE.submit(BLE.read_ring_battery_direct(ring_id, body.get("board")), timeout=60.0)
                 self._send_json(res)
                 return
-            if path == "/api/roster":
-                saved = save_roster(body.get("roster") if isinstance(body.get("roster"), dict) else body)
-                self._send_json({"ok": True, "roster": saved})
+            if path in ("/api/settings", "/api/roster"):
+                active = BLE.submit(BLE.snapshot())
+                if any(job.get("busy") and name[8:] not in body.get("roster", {}).get("numbers", {})
+                       for name, job in active.items()):
+                    raise ValueError("不能移除正在传输的设备")
+                if TEAM:
+                    if not TEAM.snapshot():
+                        raise ValueError("共享配置未就绪，请检查云盘登录和资料库权限")
+                    result = TEAM.sync(body)
+                else:
+                    result = dict(save_settings(body), pairings=pairings())
+                self._send_json({"ok": True, **result})
                 return
             self._send_json({"ok": False, "error": "Unknown API endpoint"}, status=404)
+        except (ValueError, LookupError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=400)
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc) or type(exc).__name__}, status=500)
 
 
 def main():
-    global BLE
+    global BLE, TEAM
     parser = argparse.ArgumentParser(description="Capsule Local One-Click BLE Manager Server")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--local-only", action="store_true", help="Skip team sync for isolated development")
     parser.add_argument("--concurrency", type=int, default=POOL_CONCURRENCY)
     parser.add_argument("--open", action="store_true", help="Open browser automatically")
     args = parser.parse_args()
 
-    BLE = BleManager(concurrency=args.concurrency)
+    if args.host not in ("127.0.0.1", "localhost"):
+        parser.error("工作台仅支持本机访问")
     server = None
     bound_port = args.port
     for candidate in range(args.port, args.port + 20):
@@ -396,11 +744,22 @@ def main():
             bound_port = candidate
             break
         except OSError:
-            continue
+            url = f"http://{args.host}:{candidate}/"
+            with suppress(OSError, ValueError):
+                with urlopen(url + "api/capabilities", timeout=1) as existing:
+                    if json.load(existing).get("workbench") == 1:
+                        print("工作台已运行", url)
+                        if args.open:
+                            webbrowser.open(url)
+                        return
     if server is None:
         raise RuntimeError(f"无法绑定端口 {args.port}..{args.port + 19}")
+    if not args.local_only:
+        TEAM = Team()
+        TEAM.start()
+    BLE = BleManager(concurrency=args.concurrency)
     url = f"http://{args.host}:{bound_port}/"
-    print(f"Capsule 本地一键全扫管理台已启动: {url} ({BLE.concurrency} 路 BLE 并发池)", flush=True)
+    print(f"M5 工作台已启动: {url} ({BLE.concurrency} 路 BLE 并发池)", flush=True)
     if args.open:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

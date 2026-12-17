@@ -1,0 +1,342 @@
+"""Capsule + R1 download, verified cloud upload and per-record M5 SD cleanup."""
+import asyncio
+import hashlib
+import json
+from contextlib import suppress, asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+import shutil
+import struct
+import time
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+from bleak import BleakClient
+
+from motion_cloud import Cloud
+from workbench_settings import sport_name
+
+BASE = Path(__file__).resolve().parents[1]
+CAPSULE = BASE / "m5-capsule-capture"
+CACHE = BASE / "captures" / "motion_collection"
+from capsule_ble import Board, Download, FILES, STREAM, SESSION, ota_sign, sha256
+from capsule_formats import calibration_stages, offline_samples, records
+
+RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+
+
+class Ring:
+    def __init__(self, client):
+        self.client = client
+        self.sequence = 0
+        self.queue = asyncio.Queue()
+
+    async def call(self, op, payload=b""):
+        for attempt in range(3):
+            self.sequence += 1
+            header = struct.pack("<BBBBI", 0x3a, op, 2, 0, self.sequence)
+            expected = bytes([0x3a, op | 128]) + header[2:]
+            await self.client.write_gatt_char(RX, header + payload, response=False)
+            try:
+                async with asyncio.timeout(5):
+                    while True:
+                        reply = await self.queue.get()
+                        if reply.startswith(expected) and len(reply) >= 10:
+                            break
+            except TimeoutError:
+                if attempt < 2:
+                    continue
+                raise TimeoutError("戒指读取超时")
+            error, = struct.unpack_from("<h", reply, 8)
+            if error == -2:
+                raise LookupError("戒指中未找到对应场次")
+            if error:
+                raise RuntimeError(f"戒指读取失败（{error}）")
+            return reply
+
+    async def save(self, folder, meta, progress):
+        sid = int(meta["ring_flash_id"])
+        await self.client.start_notify(TX, lambda _, data: self.queue.put_nowait(bytes(data)))
+        if (await self.call(12))[10]:
+            raise RuntimeError("戒指正在采集")
+        for index in range(256):
+            item = await self.call(4, bytes([index]))
+            identity, status, mode, size = struct.unpack_from("<IBBI", item, 10)
+            if identity == sid:
+                break
+        else:
+            raise LookupError("未找到戒指记录")
+        if mode != 8 or status != 1 or not 0 < size <= 64 * 1024 * 1024:
+            raise ValueError("戒指记录未完成或格式不符")
+        part = folder / f"ring-{sid}-{size}.part"
+        pos = part.stat().st_size if part.exists() else 0
+        with part.open("ab") as output:
+            while pos < size:
+                reply = await self.call(5, struct.pack("<IIIH", sid, pos, size, min(180, size-pos)))
+                block = reply[23:]
+                if (struct.unpack_from("<IIIB", reply, 10) != (sid, pos, size, status)
+                        or not 0 < len(block) <= min(180, size-pos)):
+                    raise ValueError("戒指数据偏移或长度异常")
+                output.write(block)
+                pos += len(block)
+                progress(f"戒指 {pos * 100 // size}%")
+        try:
+            await asyncio.to_thread(validate_ring, part, meta)
+        except ValueError:
+            part.replace(part.with_suffix(".bad"))
+            raise
+        part.replace(folder / "ring.rfc4")
+
+
+def validate_ring(path, meta):
+    with path.open("rb") as source:
+        for _ in offline_samples(source, meta):
+            pass
+
+
+def metadata(folder):
+    lines = (folder / "session.txt").read_text(encoding="utf-8").splitlines()
+    meta = dict(line.split("=", 1) for line in lines if "=" in line)
+    if meta.get("format") != "1" or not (folder / "frames.bin").stat().st_size:
+        raise ValueError("M5 场次数据不完整")
+    with (folder / "frames.bin").open("rb") as file:
+        for _ in records(file):
+            pass
+    if meta.get("ring_storage") == "rfc4":
+        if meta.get("ring_stop_confirmed") != "1" or not meta.get("ring_id"):
+            raise ValueError("缺少戒指编号或结束确认")
+    return meta
+
+
+BEIJING = timezone(timedelta(hours=8))
+
+
+def summary(raw):
+    fields = dict(line.split("=", 1) for line in raw.decode("utf-8").splitlines() if "=" in line)
+    duration = fields.get("duration_ms", "")
+    result = {"duration_ms": int(duration) if duration.isdecimal() and len(duration) < 13 else None,
+              "ring": fields.get("ring_id", ""), "sha": hashlib.sha256(raw).hexdigest()}
+    stages = calibration_stages(fields)
+    if stages and len(stages) == 1 and fields.get("format") == "1":
+        result.update(calibrations=1, calibration_stage=stages[0])
+    if result["duration_ms"] is None:
+        # Legacy firmware stored sample totals but omitted elapsed time.
+        ecg = fields.get("samples_ecg_acc_imu_ppg", "").split(",")[0]
+        if fields.get("ecg_hz") == "130" and ecg.isdecimal() and len(ecg) < 11 and int(ecg):
+            result.update(duration_ms=round(int(ecg) * 1000 / 130), duration_estimated=True)
+    # Only an explicitly recorded Unix timestamp is a wall-clock reference.
+    start = fields.get("start_unix_ms", "")
+    if start.isdecimal() and len(start) == 13:
+        result["day"] = datetime.fromtimestamp(int(start)/1000, BEIJING).date().isoformat()
+    return result
+
+
+def label_for(info, sport, day):
+    try:
+        if date.fromisoformat(day).isoformat() != day:
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise ValueError("请选择有效的采集日期") from exc
+    quality = {}
+    if info.get("calibrations") == 1:
+        quality.update(calibrations=1, calibration_stage=info["calibration_stage"],
+                       alignment="offset_only", drift_corrected=False)
+    if info.get("duration_estimated"):
+        quality["duration_estimated"] = True
+    return {**quality, "sport": sport_name(sport), "duration_ms": info.get("duration_ms"),
+            "sha": info["sha"], "day": day,
+            "time_source": "device" if info.get("day") == day else "manual"}
+
+
+def save_receipt(folder, receipt):
+    path = folder / "uploaded.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def read_receipt(folder, info):
+    path = folder / "uploaded.json"
+    if path.exists():
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if receipt["sha"] == info["sha"]:
+            return receipt
+    return None
+
+
+def previous_uploads(name):
+    details = {}
+    for folder in (CACHE / name).glob("S*"):
+        if not SESSION.fullmatch(folder.name) or folder.is_symlink() or not (folder / "uploaded.json").is_file():
+            continue
+        try:
+            info = summary((folder / "session.txt").read_bytes())
+            receipt = read_receipt(folder, info)
+            if receipt and receipt.get("sport") and isinstance(receipt.get("remote"), str):
+                details[folder.name] = dict(info, receipt=receipt)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return dict(sorted(details.items(), key=lambda item: item[1]["receipt"].get("day", ""), reverse=True))
+
+
+def estimated_durations(name):
+    """Locally audited display hints for interrupted recordings with no footer."""
+    try:
+        entries = json.loads((CACHE / name / "duration_estimates.json").read_text(encoding="utf8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(entries, dict):
+        return {}
+    return {sid: e["duration_ms"] for sid, e in entries.items()
+            if SESSION.fullmatch(sid) and isinstance(e, dict) and type(e.get("duration_ms")) is int
+            and 0 < e["duration_ms"] < 2**32}
+
+
+def excluded_from_upload(name, session, notes_sha):
+    # Bind exclusions to the board and exact recording, not a reused folder ID.
+    path = CACHE / name / "excluded_uploads.json"
+    if not path.exists():
+        return False
+    entries = json.loads(path.read_text(encoding="utf8"))
+    return entries.get(session) == notes_sha
+
+
+def archive(folder, offline, label):
+    # Fixed timestamps make a retried upload byte-identical.
+    dest = folder.parent / f"{folder.parent.name}_{folder.name}.zip"
+    with ZipFile(dest.with_suffix(".tmp"), "w") as out:
+        out.writestr(ZipInfo(f"{folder.name}/activity.json"),
+                     json.dumps(label, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"))
+        for name in (*FILES, "ring.rfc4") if offline else FILES:
+            info = ZipInfo(f"{folder.name}/{name}")
+            info.compress_type = ZIP_DEFLATED
+            with (folder / name).open("rb") as src, out.open(info, "w") as dst:
+                shutil.copyfileobj(src, dst)
+    dest.with_suffix(".tmp").replace(dest)
+    return dest
+
+
+class MotionDownload(Download):
+    async def list_records(self, name):
+        partials = {}
+        card_ids = [s async for s in self.sessions(partials)]
+        # Prefer completed sessions in the picker. On older firmware, inspect
+        # the small session notes to distinguish partial recordings.
+        candidates = [s for s in card_ids if not s.endswith(".partial")]
+        candidates.extend(s for s in card_ids if s.endswith(".partial") and
+                          (partials[s]["calibrations"] == 1 or not self.can_delete_manual))
+        details = {}
+        for i, session in enumerate(candidates, 1):
+            self.progress(f"读取记录 {i}/{len(candidates)}")
+            size, digest = await self.describe(session, "session.txt")
+            if not 0 < size <= 1024 * 1024:
+                if session.endswith(".partial"):
+                    continue
+                raise ValueError("采集摘要长度异常")
+            raw = b"".join([part async for part in self.stream(session, "session.txt", 0, size)])
+            info = summary(raw)
+            if len(raw) != size or info["sha"] != digest:
+                raise ValueError("采集摘要校验失败")
+            if excluded_from_upload(name, session, digest):
+                continue
+            if session.endswith(".partial"):
+                if info.get("calibrations") != 1:
+                    continue
+                partials[session].update(info)
+            info["receipt"] = read_receipt(CACHE / name / session, info)
+            details[session] = info
+        return {"sessions": list(details), "details": details, "card_ids": card_ids, "partials": partials,
+                "can_delete": self.can_delete, "listed_at": time.monotonic()}
+
+    async def stream(self, session, file, pos, size):
+        async for block in super().stream(session, file, pos, size):
+            pos += len(block)
+            if file == "frames.bin":
+                self.progress(f"M5 {pos * 100 // size}%")
+            yield block
+
+    async def verified_folder(self, name, session):
+        folder = CACHE / name / session
+        if not folder.exists():
+            return await self.save(name, session, CACHE)
+        for file in FILES:
+            size, digest = await self.describe(session, file)
+            path = folder / file
+            if path.stat().st_size != size or await asyncio.to_thread(sha256, path) != digest:
+                raise ValueError("M5 同名场次与本地副本不符")
+        return folder
+
+
+@asynccontextmanager
+async def file_link(manager, name, progress):
+    target = await manager.find(name)
+    async with manager.sem, BleakClient(target, timeout=12, winrt={"use_cached_services": False}) as client:
+        job = MotionDownload(Board(client))
+        job.progress = progress
+        if not client.services.get_characteristic(STREAM):
+            raise RuntimeError("蓝牙传输需要 M5 固件 0.4.3 或更高版本")
+        key = ota_sign.load(BASE / ".tools/capsule-ota.dpapi", CAPSULE / "include/ota_public_key.h")
+        try:
+            await job.authorize(name, key)
+            yield job, key
+        finally:
+            if client.is_connected:
+                with suppress(Exception):
+                    await asyncio.wait_for(job.board.call("files.close"), 3)
+
+
+async def transfer(manager, name, session, progress, label=None):
+    progress("连接 M5")
+    async with file_link(manager, name, progress) as (job, _):
+        if session is None:
+            return await job.list_records(name)
+        progress("读取 M5")
+        folder = await job.verified_folder(name, session)
+    if not label or sha256(folder / "session.txt") != label["sha"]:
+        raise ValueError("采集记录已变化，请重新读取")
+    meta = await asyncio.to_thread(metadata, folder)
+    if session.endswith(".partial") and (label.get("calibrations") != 1 or
+            calibration_stages(meta) != [label.get("calibration_stage")]):
+        raise ValueError("未找到完整的单次校准，未上传")
+    offline = meta.get("ring_storage") == "rfc4"
+    if offline:
+        ring_file = folder / "ring.rfc4"
+        if ring_file.exists():
+            await asyncio.to_thread(validate_ring, ring_file, meta)
+        else:
+            ring = "RR_" + meta["ring_id"]
+            progress("连接 " + ring)
+            async with manager.lock(ring):
+                device = await manager.find(ring)
+                async with manager.sem, BleakClient(device, timeout=12) as client:
+                    await Ring(client).save(folder, meta, progress)
+    progress("打包")
+    await asyncio.to_thread(archive, folder, offline, label)
+    return await upload(manager, folder, label, progress)
+
+
+async def upload(manager, folder, label, progress):
+    from sd_cleanup import archive_hashes, clear_verified
+    progress("上传云盘")
+    path = folder.parent / f"{folder.parent.name}_{folder.name}.zip"
+    notes, frames, archive_digest = await asyncio.to_thread(archive_hashes, path, folder.name)
+    if excluded_from_upload(folder.parent.name, folder.name, notes):
+        raise ValueError("该片段已排除上传")
+    if notes != label["sha"]:
+        raise ValueError("本机压缩包与采集记录不符")
+    cloud = await asyncio.to_thread(Cloud)
+    remote = await asyncio.to_thread(cloud.upload, path, label["sport"], label["day"], progress)
+    if archive_digest != await asyncio.to_thread(sha256, path):
+        raise ValueError("上传期间本机压缩包发生变化")
+    receipt = dict(label, remote=remote, frames_sha=frames)
+    save_receipt(folder, receipt)
+    progress("清理 SD 卡")
+    try:
+        await clear_verified(manager, folder.parent.name, folder.name, (notes, frames),
+                             single=label.get("calibrations") == 1)
+        receipt["cleared"] = True
+    except Exception as exc:
+        receipt["cleanup_error"] = (str(exc) or "未确认清理结果，请重新读取 SD 卡")[:140]
+    with suppress(OSError):
+        save_receipt(folder, receipt)
+    return {"remote": remote, "receipt": receipt}

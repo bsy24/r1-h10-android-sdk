@@ -94,11 +94,11 @@ export async function callLocalBleRpc(addr, ops) {
   });
 }
 
-export async function readRingBatteryLocal(ringId) {
+export async function readRingBatteryLocal(ringId, board) {
   const res = await fetch('./api/ring-battery-direct', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ring_id: ringId }),
+    body: JSON.stringify({ ring_id: ringId, board }),
   });
   const data = await res.json();
   if (!res.ok || !data?.ok) throw new Error(data?.error || '本地直读戒指电量失败。');

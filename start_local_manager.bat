@@ -1,15 +1,11 @@
 @echo off
-chcp 65001 >nul
 setlocal
-set "SCRIPT_DIR=%~dp0"
-set "VENV_PY=%SCRIPT_DIR%..\.pio-venv\Scripts\python.exe"
-
-if exist "%VENV_PY%" (
-  set "PY=%VENV_PY%"
-) else (
-  set "PY=python"
-)
-
-echo 正在启动 Capsule 本地一键全扫管理台（自动选择可用端口并打开浏览器）...
-"%PY%" "%SCRIPT_DIR%local_ble_server.py" --host 127.0.0.1 --port 8766 --open
+chcp 65001 >nul
+cd /d "%~dp0"
+call prepare_python.bat
+if errorlevel 1 goto failed
+"%PY%" -X utf8 local_ble_server.py --host 127.0.0.1 --port 8766 --open
+if not errorlevel 1 exit /b 0
+:failed
 pause
+exit /b 1

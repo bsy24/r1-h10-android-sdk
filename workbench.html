@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>M5 设备</title>
+  <link rel="icon" href="icon.svg">
+  <link rel="stylesheet" href="workbench.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>M5 设备</h1>
+      <output id="count"></output>
+      <button id="settings" disabled>设置</button>
+      <button id="batch" aria-haspopup="dialog" aria-controls="batch-dialog" disabled>批量传输</button>
+      <button id="ring-all" aria-haspopup="dialog" aria-controls="ring-dialog" disabled>戒指电量全部查询</button>
+      <button class="primary" id="check-all" disabled>
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="m12.5 12.5 5 5"/></svg>
+        <span>全部查找</span>
+      </button>
+    </header>
+    <p id="sync-state" role="status"></p>
+    <p id="error" role="alert"></p>
+    <div class="grid">
+      <table>
+        <thead><tr><th>序号</th><th>M5 编号</th><th>M5 状态</th><th>M5 电量</th><th>SD 卡</th><th>Polar H10</th><th>戒指</th><th>戒指电量</th><th>操作</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </main>
+  <template id="row">
+    <tr>
+      <td></td><td></td><td><span class="status"></span></td><td></td><td></td><td></td><td></td>
+      <td><button data-op="battery" aria-label="查戒指电量"></button></td>
+      <td><div class="actions">
+        <button data-op="check">查找</button>
+        <button data-op="edit">修改</button>
+        <button data-op="files">传输</button>
+      </div></td>
+    </tr>
+  </template>
+  <dialog id="device-dialog" aria-labelledby="target">
+    <header><h2 id="target"></h2><button id="close" aria-label="关闭">×</button></header>
+    <form id="editor" hidden>
+      <fieldset>
+        <label for="polar">Polar H10</label>
+        <div><input id="polar" maxlength="8" spellcheck="false" autocomplete="off"><button type="button" data-pick="polar">选取</button></div>
+        <label for="ring">戒指</label>
+        <div><input id="ring" maxlength="32" spellcheck="false" autocomplete="off"><button type="button" data-pick="ring">选取</button></div>
+      </fieldset>
+      <footer>
+        <button type="button" id="identify">响铃</button>
+        <button type="button" id="reload">重读</button>
+        <button class="primary" id="save">保存</button>
+      </footer>
+    </form>
+    <section id="files" hidden>
+      <label for="session">采集记录</label>
+      <select id="session"></select>
+      <div id="classification">
+        <label for="sport">运动种类</label>
+        <select id="sport" required></select>
+        <label for="day">采集日期</label>
+        <input type="date" id="day" max="9999-12-31" required>
+      </div>
+      <footer><button id="card">清理 SD 卡</button><button id="list">重新读取</button><button class="primary" id="send">上传至清华云盘</button></footer>
+    </section>
+    <p role="status" id="feedback"></p>
+  </dialog>
+  <dialog id="card-dialog" aria-labelledby="card-title">
+    <header><h2 id="card-title"></h2><button type="button" id="card-close" aria-label="关闭">×</button></header>
+    <div class="batch-meta" id="card-selection" hidden>
+      <label><input type="checkbox" id="card-all">全选</label>
+      <select id="card-filter" aria-label="片段分类"></select>
+      <output id="card-count"></output>
+    </div>
+    <div id="card-items"></div>
+    <p role="status" id="card-message"></p>
+    <footer><button id="card-refresh">重新读取</button><button id="card-delete" disabled>删除所选片段</button></footer>
+  </dialog>
+  <dialog id="batch-dialog" aria-labelledby="batch-title">
+    <header><h2 id="batch-title">批量传输</h2><button class="dismiss" aria-label="关闭">×</button></header>
+    <div class="batch-fields">
+      <label>运动种类<select id="batch-sport" required></select></label>
+      <label>采集日期<input type="date" id="batch-day" max="9999-12-31" required></label>
+    </div>
+    <div class="batch-meta">
+      <label><input type="checkbox" id="batch-all">全选</label>
+      <output id="batch-count"></output>
+    </div>
+    <div id="batch-items"></div>
+    <footer>
+      <button id="batch-back" hidden>重选设备</button>
+      <button class="primary" id="batch-next">读取记录</button>
+    </footer>
+  </dialog>
+  <dialog id="ring-dialog" aria-labelledby="ring-title">
+    <header><h2 id="ring-title">戒指电量</h2><button class="dismiss" aria-label="关闭">×</button></header>
+    <form id="ring-query">
+      <div class="inline"><input id="ring-number" list="ring-ids" maxlength="35" aria-label="戒指编号" placeholder="输入或选择编号单查" autocomplete="off"><button class="primary">查询全部</button></div>
+      <datalist id="ring-ids"></datalist>
+      <p id="ring-result" role="status"></p>
+    </form>
+  </dialog>
+  <dialog id="preferences" aria-label="工作台设置">
+    <header><h2>设置</h2><button class="dismiss" aria-label="关闭">×</button></header>
+    <nav><button id="devices-tab" aria-pressed="true">M5 设备</button><button id="sports-tab" aria-pressed="false">运动种类</button><button id="bindings-tab" aria-pressed="false">绑定记录</button></nav>
+    <section id="bindings" hidden><div id="binding-items"></div></section>
+    <section id="devices-settings">
+      <form class="inline" id="add-board">
+        <input id="new-board" list="nearby" aria-label="M5 编号" placeholder="12 位 M5 编号" autocomplete="off" required>
+        <datalist id="nearby"></datalist>
+        <button id="find-boards" type="button">查找附近</button><button>添加</button>
+      </form>
+      <div id="devices-list" class="settings-list"></div>
+    </section>
+    <section id="sports-settings" hidden>
+      <form class="inline" id="add-sport"><input id="new-sport" aria-label="新运动种类" maxlength="40" placeholder="运动名称" required><button>添加</button></form>
+      <div id="sports-list" class="settings-list"></div>
+    </section>
+    <p id="settings-error" role="alert"></p>
+    <footer><button class="dismiss">取消</button><button id="apply" class="primary">保存设置</button></footer>
+  </dialog>
+  <script type="module" src="workbench.js"></script>
+</body>
+</html>

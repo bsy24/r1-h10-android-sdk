@@ -2,3 +2,16 @@ test-results/
 node_modules/
 __pycache__/
 local_m5_roster.json
+local_m5_pairings.json*
+local_workbench.json*
+
+local_*.json*
+.venv/
+*.dpapi
+*.pem
+*.key
+*.m5request
+*.m5grant
+*.zip
+.env*
+captures/

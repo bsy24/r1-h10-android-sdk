@@ -1,0 +1,139 @@
+* { box-sizing: border-box }
+:root { font: 14px/1.45 "Segoe UI", "Microsoft YaHei UI", sans-serif; color: #1a2434; background: #fff; --blue: #165acc; --muted: #677485; --border: #e3e8ee }
+body, h1, h2, p { margin: 0 }
+main { width: min(1176px, 96%); margin: auto; padding: clamp(12px, 3vh, 32px) 0 16px }
+header, footer, fieldset div, .actions, button { display: flex; align-items: center; gap: 8px }
+header { margin-bottom: 16px }
+h1 { font-size: 21px; font-weight: 650 }
+h2 { font-size: 17px }
+output { color: var(--muted); font-variant-numeric: tabular-nums }
+button, input, select { color: inherit; font: inherit; background: white; border: 1px solid #cdd5df; border-radius: 6px; padding: 7px 13px }
+button { cursor: pointer; white-space: nowrap; justify-content: center }
+button:not(:disabled):hover { background: #edf4ff; color: #134cad }
+button:disabled { opacity: .45; cursor: default }
+button.primary { color: #fff; background: var(--blue); border-color: transparent }
+button.primary:hover:not(:disabled) { color: #fff; background: #1049aa }
+:focus-visible { outline: 2px solid #4285ea; outline-offset: 2px }
+header button:first-of-type { margin-left: auto }
+.grid { border: 1px solid var(--border); border-radius: 9px; overflow-x: auto }
+table { border-collapse: collapse; width: 100%; text-align: left; white-space: nowrap; font-variant-numeric: tabular-nums }
+th, td { padding: 0 clamp(8px, 1.15vw, 16px); height: clamp(42px, calc((100vh - 146px) / 13), 56px) }
+th { background: #f5f7fa; color: #536075; font-size: 13px; font-weight: 500; height: 40px }
+td { border-top: 1px solid var(--border) }
+tbody tr:hover { background: #f8faff }
+td:first-child, th:first-child { text-align: center; width: 64px; color: var(--muted) }
+td:nth-child(2), td:nth-child(6), td:nth-child(7) { font-family: Consolas, monospace }
+td:nth-child(2) { font-weight: 600 }
+td:nth-child(3) { width: 132px }
+td:last-child, th:last-child { width: 1%; text-align: center }
+td button, #close { border: 0; color: var(--blue); background: transparent; padding: 6px 8px }
+td button:disabled { opacity: .62; color: var(--muted) }
+td button[data-op=battery] { min-width: 46px; margin-left: -6px }
+.status { display: flex; gap: 7px; align-items: center; color: var(--muted); font-size: 13px }
+.status::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #c1c9d4 }
+.status.ok { color: #097350 }
+.status.busy { color: var(--blue) }
+.status:is(.ok,.busy,.bad)::before { background: currentColor }
+.bad, #error { color: #ba3530 }
+.empty { color: #a4aebb }
+dialog { border: none; border-radius: 12px; width: min(408px, 96%); padding: 22px 24px; color: inherit; box-shadow: 0 12px 54px #0a24572b }
+dialog::backdrop { background: #15234042 }
+#close { font: 23px/1 Arial; color: var(--muted) }
+fieldset { border: 0; padding: 0; margin: 0; min-width: 0 }
+input, select { width: 100%; min-width: 0; font-family: Consolas, monospace; height: 38px }
+label { display: block; margin: 14px 0 6px; color: #526071 }
+footer { justify-content: flex-end; margin-top: 24px }
+#identify { margin-right: auto }
+p:not(:empty) { padding: 10px 0; overflow-wrap: anywhere }
+@media (max-width: 900px) {
+  .actions { gap: 0 }
+  th, td { padding: 0 7px }
+  th:last-child, td:last-child { position: sticky; right: 0; background: white; box-shadow: -1px 0 var(--border) }
+  th:last-child { background: #f5f7fa }
+}
+@media (max-width: 600px) {
+  main > header { flex-wrap: wrap; gap: 6px }
+  main > header button { font-size: 13px; padding: 7px 8px }
+  h1 { font-size: 17px }
+  main { width: 96% }
+  table { font-size: 12px }
+  th, td { padding: 0 4px }
+  td button { padding: 8px 5px }
+  th:first-child, td:first-child { min-width: 34px }
+  .status { font-size: 12px; gap: 3px }
+  .status::before { display: none }
+}
+[hidden] { display: none !important }
+#preferences { width: min(490px, 96%) }
+#preferences nav, .inline, .settings-list > div { display: flex; align-items: center; gap: 8px }
+#preferences nav { border-bottom: 1px solid var(--border); margin-bottom: 16px }
+#preferences nav button, .settings-list button { background: transparent; border: none; border-radius: 0; color: var(--muted) }
+#preferences nav button[aria-pressed=true] { color: var(--blue); border-bottom: 2px solid currentColor }
+.settings-list { max-height: min(48vh, 485px); overflow-y: auto; margin-top: 12px }
+.settings-list > div { min-height: 44px; padding: 4px 0; border-top: 1px solid var(--border) }
+.settings-list input { height: 32px; padding: 4px 8px }
+.settings-list input[type=number] { width: 78px }
+.settings-list button { color: #ac3b34; margin-left: auto }
+#settings-error { color: #ba3530 }
+#devices-list span { font-family: Consolas, monospace }
+#files select, #new-sport, #sports-list input, #ring-number { font-family: inherit }
+header .dismiss { color: var(--muted); background: transparent; border: none; font: 23px/1 Arial; padding: 6px 8px }
+#ring-result:not(.bad) { font-size: 18px }
+#feedback:not(.bad) { color: #126947 }
+#feedback small { display: block; color: var(--muted); margin-top: 5px }
+td button[data-op=files] { max-width: 120px; overflow: hidden }
+#batch-dialog, #card-dialog { width: min(532px, 96%) }
+#files footer { flex-wrap: wrap }
+#files footer button { padding-inline: 9px }
+#card { margin-right: auto; color: #ac3b34 }
+#card-delete { color: white; background: #b33131; border: 0 }
+#card-close { border: none; color: var(--muted); font: 23px/1 Arial; padding: 6px 8px }
+#card-items { max-height: 55vh; overflow-y: auto }
+#card-items label { display: flex; gap: 10px; align-items: center; border-top: 1px solid var(--border); margin: 0; padding: 10px 0; cursor: pointer; color: inherit }
+#card-selection label { display: flex; align-items: center; gap: 10px; cursor: pointer; margin: 0 }
+#card-dialog input[type=checkbox] { width: 16px; height: 16px; flex: none; margin: 0; accent-color: #b33131 }
+#card-items small { display: block; color: var(--muted); overflow-wrap: anywhere }
+#card-items strong { margin-left: auto; font-weight: 500; white-space: nowrap; font-size: 13px }
+#card-items .saved { color: #126947 }
+#card-items .once { color: #94600c }
+#card-filter { width: auto; font-family: inherit; height: 32px; padding: 3px 6px }
+#card-selection { flex-wrap: wrap; gap: 8px }
+#card-items label:has(input:checked) { background: #fff5f5 }
+.batch-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 12px }
+#batch-dialog label { display: flex; align-items: center; gap: 8px; margin: 0; min-width: 0 }
+#batch-dialog .batch-fields label { flex-direction: column; align-items: stretch }
+.batch-fields select, .batch-fields input { font-family: inherit; padding-inline: 8px; color: #1a2434 }
+.batch-meta, .batch-item { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+.batch-meta { margin: 18px 0 8px }
+#batch-dialog input[type=checkbox] { width: 16px; height: 16px; margin: 0; accent-color: var(--blue); flex: none; cursor: pointer }
+#batch-items { overflow-y: auto; max-height: clamp(128px, calc(100dvh - 320px), 520px); border-block: 1px solid var(--border) }
+.batch-item { padding: 5px 0; min-height: 33px }
+.batch-item + .batch-item { border-top: 1px solid var(--border) }
+#batch-items label { flex: 1; color: inherit; cursor: pointer }
+#batch-items label:has(input:checked) { color: var(--blue) }
+.batch-item small { color: var(--muted); font: 13px Consolas, monospace }
+.batch-item > span { text-align: right; overflow-wrap: anywhere; max-width: 70%; white-space: pre-line }
+.batch-item > strong { font-weight: 500 }
+#batch-dialog footer { margin-top: 16px }
+@media (max-width: 600px) {
+  main > header { display: grid; grid-template-columns: auto 1fr auto auto; gap: 6px }
+  #batch { max-width: 30vw; overflow: hidden }
+  #batch { grid-column: 3; grid-row: 1 }
+  #ring-all { grid-column: 1 / 3; grid-row: 2 }
+  #check-all { grid-column: 3 / 5; grid-row: 2 }
+  #settings { grid-column: 4; grid-row: 1 }
+  #preferences, #device-dialog, #batch-dialog { padding: 16px }
+  .batch-fields { gap: 6px }
+  .batch-item { font-size: 13px; min-height: 40px }
+  .batch-item small { font-size: 12px }
+  .inline button { padding: 7px }
+}
+
+#sync-state { color: #925710 }
+#binding-items { max-height: 55vh; overflow: auto }
+#binding-items article { display: grid; grid-template-columns: 85px 1fr; gap: 4px 10px; padding: 10px 0; border-top: 1px solid var(--border) }
+#binding-items article:first-child { border-top: 0 }
+#binding-items small { color: var(--muted); font-variant-numeric: tabular-nums }
+#binding-items span { overflow-wrap: anywhere }
+#binding-items strong { font-weight: 600 }
+#preferences nav { gap: 0 }

@@ -36,6 +36,7 @@ from urllib.request import urlopen
 
 TEAM = None
 PAIRINGS_FILE = ROOT / "local_m5_pairings.json"
+RING_ADDR_FILE = ROOT / "local_ring_addresses.json"
 SVC_UUID = "e0b00001-7a7b-4e84-a71e-313e76b8c001"
 CMD_UUID = "e0b00002-7a7b-4e84-a71e-313e76b8c001"
 RSP_UUID = "e0b00003-7a7b-4e84-a71e-313e76b8c001"
@@ -52,6 +53,14 @@ def ring_addresses():
     # Some WinRT advertisements lack a scan response. Only reuse addresses
     # confirmed by this workstation, and check the name again on connection.
     known = {}
+    try:
+        cached = json.loads(RING_ADDR_FILE.read_text(encoding="utf-8"))
+        if isinstance(cached, dict):
+            for addr, name in cached.items():
+                if isinstance(addr, str) and isinstance(name, str) and name.startswith("RR_"):
+                    known[addr.upper()] = name
+    except (OSError, ValueError):
+        pass
     for file in (ROOT.parent / ".tools").glob("????-031-verified.json"):
         try:
             record = json.loads(file.read_text(encoding="utf-8"))
@@ -60,6 +69,19 @@ def ring_addresses():
         except (OSError, KeyError, ValueError):
             continue
     return known
+
+
+def remember_ring_address(known: dict, address: str, name: str):
+    if not address or not name or not name.startswith("RR_"):
+        return
+    addr = address.upper()
+    if known.get(addr) == name:
+        return
+    known[addr] = name
+    tmp = RING_ADDR_FILE.with_suffix(".json.tmp")
+    with suppress(OSError):
+        tmp.write_text(json.dumps(known, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(RING_ADDR_FILE)
 
 
 async def ring_percent(client):
@@ -174,7 +196,10 @@ class BleManager:
             if self.scanned < started:
                 devices = {}
                 def accept(device, adv):
-                    name = (adv.local_name or self.ring_addresses.get(device.address.upper()) or device.name or "").strip()
+                    adv_name = (adv.local_name or "").strip()
+                    if adv_name.startswith("RR_"):
+                        remember_ring_address(self.ring_addresses, device.address, adv_name)
+                    name = (adv_name or self.ring_addresses.get(device.address.upper()) or device.name or "").strip()
                     packet = getattr(device.details, "adv", None)
                     if name.startswith("RR_") and packet is not None and not packet.is_connectable:
                         return
@@ -186,9 +211,35 @@ class BleManager:
                 self.scanned = time.monotonic()
         return list(self.nearby)
 
+    def known_ring_address(self, name: str):
+        for addr, mapped in getattr(self, "ring_addresses", {}).items():
+            if mapped == name:
+                return addr
+        return None
+
     async def find(self, name):
         if name not in self.nearby or time.monotonic() - self.scanned > 90:
+            if name.startswith("RR_"):
+                known_addr = self.known_ring_address(name)
+                if known_addr:
+                    return known_addr
             await self.discover()
+        if name not in self.nearby and name.startswith("RR_"):
+            known_addr = self.known_ring_address(name)
+            if known_addr:
+                return known_addr
+            def matches(device, adv):
+                adv_name = (adv.local_name or "").strip()
+                if adv_name.startswith("RR_"):
+                    remember_ring_address(self.ring_addresses, device.address, adv_name)
+                packet = getattr(device.details, "adv", None)
+                if packet is not None and not packet.is_connectable:
+                    return False
+                return (adv_name or self.ring_addresses.get(device.address.upper()) or device.name) == name
+            async with self.scan_lock:
+                dev = await BleakScanner.find_device_by_filter(matches, timeout=15.0)
+            if dev is not None:
+                self.nearby[name] = dev
         if name not in self.nearby:
             raise LookupError("未发现 " + name)
         return self.nearby[name]
@@ -535,19 +586,25 @@ class BleManager:
         if board:
             dev = await self.find(target_name)
         else:
-            def matches(device, adv):
-                packet = getattr(device.details, "adv", None)
-                if packet is not None and not packet.is_connectable:
-                    return False
-                return (adv.local_name or self.ring_addresses.get(device.address.upper())
-                        or device.name) == target_name
-            async with self.scan_lock:
-                dev = await BleakScanner.find_device_by_filter(matches, timeout=8)
+            dev = None if refresh else self.known_ring_address(target_name)
             if not dev:
-                raise LookupError("未发现 " + target_name)
+                known = getattr(self, "ring_addresses", {})
+                def matches(device, adv):
+                    adv_name = (adv.local_name or "").strip()
+                    if adv_name.startswith("RR_") and isinstance(known, dict):
+                        remember_ring_address(known, device.address, adv_name)
+                    packet = getattr(device.details, "adv", None)
+                    if packet is not None and not packet.is_connectable:
+                        return False
+                    return (adv_name or known.get(device.address.upper())
+                            or device.name) == target_name
+                async with self.scan_lock:
+                    dev = await BleakScanner.find_device_by_filter(matches, timeout=15)
+                if not dev:
+                    raise LookupError("未发现 " + target_name)
         options = {"address_type": "random", "use_cached_services": not refresh}
         async with self.sem:
-            client = BleakClient(dev, timeout=12 if board else 14, winrt=options)
+            client = BleakClient(dev, timeout=22, winrt=options)
             try:
                 await client.connect()
                 if client.name != target_name:

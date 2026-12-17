@@ -5,10 +5,14 @@
 ## 加入已有团队
 
 1. 准备 Windows 10/11、蓝牙、Python 3.11 或更新版本和清华云盘客户端。用自己的账号登录，确认有团队 `motion_collection` 资料库的读写权限。请管理员共享整个资料库，只有文件夹链接无法同步。不要新建同名资料库。
-2. [下载工作台 ZIP](https://github.com/bsy24/r1-h10-android-sdk/archive/refs/heads/m5-web-workbench.zip)，解压到可写目录。双击 `start_local_manager.bat`，首次运行会联网安装依赖，随后自动在浏览器打开 [M5 工作台](http://127.0.0.1:8766/)。端口被占用时请使用启动窗口显示的地址。使用期间保持启动窗口开启。
+2. 推荐使用 Git 克隆一次，后续更新只需双击 `update_workbench.bat`（或执行 `git pull`），无需反复重新下载压缩包：
+   ```powershell
+   git clone -b m5-web-workbench https://github.com/bsy24/r1-h10-android-sdk.git
+   ```
+   （无 Git 环境时也可[下载工作台 ZIP](https://github.com/bsy24/r1-h10-android-sdk/archive/refs/heads/m5-web-workbench.zip)解压到可写目录。）双击 `start_local_manager.bat`，首次运行会联网安装依赖，随后自动在浏览器打开 [M5 工作台](http://127.0.0.1:8766/)。端口被占用时请使用启动窗口显示的地址。使用期间保持启动窗口开启。
 3. 进入「设置 → 绑定记录」核对团队。点击「查找」读取本机附近的 M5。「修改」会写入 M5 并读回验证。访问 SD 卡与传输数据需要再完成下面的一次授权。
 
-浏览器只连接当前电脑的本地服务。直接用浏览器打开源码、静态托管的 HTML 或另一台电脑的 127.0.0.1 都无法连接本机的蓝牙服务。代码更新后，先等传输结束，关闭启动窗口，更新代码并重新启动。已有团队配置会从云盘恢复。
+浏览器只连接当前电脑的本地服务。直接用浏览器打开源码、静态托管的 HTML 或另一台电脑的 127.0.0.1 都无法连接本机的蓝牙服务。代码更新后，先等传输结束，关闭启动窗口，双击 `update_workbench.bat`（或运行 `git pull --ff-only origin m5-web-workbench`）更新代码后再重新启动。本机授权、依赖环境和已有团队配置都会保留。
 
 ## 新电脑读卡授权
 

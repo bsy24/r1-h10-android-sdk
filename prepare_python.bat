@@ -6,10 +6,11 @@ if exist "%~dp0..\.tools\pio\Scripts\python.exe" (
   exit /b 0
 )
 where py >nul 2>nul
-if errorlevel 1 (
+if not errorlevel 1 (
+  py -3 -m venv .venv >nul 2>nul
+)
+if not exist "%PY%" (
   python -m venv .venv
-) else (
-  py -3 -m venv .venv
 )
 if errorlevel 1 goto fail
 :check

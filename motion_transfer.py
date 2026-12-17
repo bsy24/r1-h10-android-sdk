@@ -306,10 +306,24 @@ async def transfer(manager, name, session, progress, label=None):
         else:
             ring = "RR_" + meta["ring_id"]
             progress("连接 " + ring)
+            await asyncio.sleep(0.35)
             async with manager.lock(ring):
-                device = await manager.find(ring)
-                async with manager.sem, BleakClient(device, timeout=12) as client:
-                    await Ring(client).save(folder, meta, progress)
+                for attempt in range(2):
+                    device = await manager.find(ring)
+                    opts = {"address_type": "random", "use_cached_services": attempt == 0}
+                    try:
+                        async with manager.sem, BleakClient(device, timeout=22, winrt=opts) as client:
+                            await Ring(client).save(folder, meta, progress)
+                        break
+                    except TimeoutError:
+                        if attempt == 1:
+                            raise
+                        if hasattr(manager, "nearby"):
+                            manager.nearby.pop(ring, None)
+                        if hasattr(manager, "ring_addresses"):
+                            for addr in [k for k, v in manager.ring_addresses.items() if v == ring]:
+                                manager.ring_addresses.pop(addr, None)
+                        await asyncio.sleep(0.5)
     progress("打包")
     await asyncio.to_thread(archive, folder, offline, label)
     return await upload(manager, folder, label, progress)

@@ -8,6 +8,7 @@ try {
   page.setDefaultTimeout(5000);
   const errors = [], requests = [], jobs = {};
   const rings = [];
+  const savedConfigs = [];
   let batching = false;
   const batchRequests = [];
   const cardRequests = [];
@@ -81,8 +82,8 @@ try {
     }
     assert.equal(path, '/api/device');
     if (body.board === first[1]) await delayed;
-    if (body.action === 'save') assert.deepEqual(body.config,{revision:3,polar_id:'ABCDEF11',ring_id:'0123'});
-    const config = body.config ? {...body.config,revision:4} : {revision:3,polar_id:'ABCDEF00',ring_id:'0417'};
+    if (body.action === 'save') savedConfigs.push(body.config);
+    const config = body.config ? {...body.config,revision:body.config.revision+1} : {revision:3,polar_id:'ABCDEF00',ring_id:'0417'};
     const state = body.board === first[2] ? 'recording' : 'idle';
     return reply({status:{name,state,config_locked:state!=='idle',sd:'ready',battery:{percent:75},ring_bat:{p:66}},config});
   });
@@ -106,10 +107,13 @@ try {
   assert.equal(await page.inputValue('#ring'),'0123');
   await page.click('#save');
   await rows.first().getByText('0123').waitFor();
+  assert.deepEqual(savedConfigs,[{revision:3,polar_id:'ABCDEF11',ring_id:'0123'}]);
   assert.equal(await rows.first().locator('.status').innerText(),'可连接');
   assert.equal(await rows.nth(1).locator('td').nth(6).textContent(),'0417');
   await rows.nth(2).getByText('修改').click();
   assert.ok(await page.isDisabled('#save'));
+  assert.ok(await page.isDisabled('[data-clear=polar]'));
+  assert.ok(await page.isDisabled('[data-clear=ring]'));
   await page.click('#close');
   await page.getByRole('button',{name:'戒指电量全部查询'}).click();
   assert.equal(await page.locator('#direct').count(),0);
@@ -120,6 +124,28 @@ try {
   await page.waitForFunction(()=>!document.querySelector('#ring-all').disabled);
   assert.deepEqual(rings.sort(),['0123','0123','0417']);
   assert.equal(await rows.nth(2).locator('[data-op=battery]').textContent(),'66%');
+  await rows.first().getByText('修改').click();
+  await page.click('[data-clear=polar]');
+  assert.equal(await page.inputValue('#ring'),'0123');
+  assert.equal(await page.inputValue('#polar'),'');
+  assert.ok(await page.isVisible('#missing-pair'));
+  await page.click('#close');
+  assert.equal(savedConfigs.length,1);
+  await rows.first().getByText('修改').click();
+  assert.equal(await page.inputValue('#polar'),'ABCDEF11');
+  await page.click('[data-clear=ring]');
+  assert.equal(await page.inputValue('#polar'),'ABCDEF11');
+  assert.equal(await page.inputValue('#ring'),'');
+  await page.click('#save');
+  await rows.first().locator('td').nth(6).getByText('未绑定').waitFor();
+  assert.deepEqual(savedConfigs.at(-1), {revision:4,polar_id:'ABCDEF11',ring_id:''});
+  assert.ok(await rows.first().locator('[data-op=battery]').isDisabled());
+  assert.equal(await rows.first().locator('[data-op=battery]').textContent(),'—');
+  await rows.first().getByText('修改').click();
+  await page.click('[data-clear=polar]');
+  await page.click('#save');
+  await rows.first().locator('td').nth(5).getByText('未绑定').waitFor();
+  assert.deepEqual(savedConfigs.at(-1), {revision:5,polar_id:'',ring_id:''});
   rings.length = 0;
   await page.reload();
   await page.click('#ring-all');
@@ -243,6 +269,10 @@ try {
   assert.equal(await page.locator('#batch-sport option').last().innerText(),'攀岩');
   assert.ok(await page.locator('#batch-dialog').evaluate(d=>d.scrollWidth<=d.clientWidth));
   await page.click('#batch-dialog .dismiss');
+  await rows.first().getByText('修改').click();
+  await page.waitForSelector('#editor fieldset:enabled');
+  assert.ok(await page.locator('#device-dialog').evaluate(d=>d.scrollWidth<=d.clientWidth));
+  await page.click('#close');
   // A second browser can see verified pairings without discovering any BLE devices.
   const other = await browser.newPage({viewport:{width:390,height:844}});
   other.setDefaultTimeout(6500);
@@ -259,6 +289,7 @@ try {
     return route.fulfill({json:{ok:true,...data}});
   });
   await other.goto(url);
+  await other.getByText('云盘已同步').waitFor();
   await other.locator('tbody tr').first().getByText('1111').waitFor();
   data.pairings[board] = {revision:2, polar_id:'1234ABCD',ring_id:'2222'};
   history.push({board,config:data.pairings[board],at:'2026-01-02T00:00:00Z'});
@@ -276,6 +307,12 @@ try {
   await other.click('#preferences header .dismiss');
   await other.click('#batch');
   assert.equal(await other.locator('#batch-sport option').last().textContent(),'跑步');
+  await other.click('#batch-dialog .dismiss');
+  data.sync.pending = 1;
+  data.pairings[board] = {revision:3,polar_id:'',ring_id:'2222'};
+  await other.locator('tbody tr').first().getByText('未绑定').waitFor();
+  assert.ok(await other.isHidden('#sync-ok'));
+  assert.equal(await other.locator('tbody tr').first().locator('td').nth(6).textContent(),'2222');
   assert.deepEqual(errors,[]);
   console.log('PASS roster, manual scan, independent edit, capture lock, single and batch transfers, layout');
 } finally {await browser.close()}

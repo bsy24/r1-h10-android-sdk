@@ -81,6 +81,16 @@ class TeamSync(unittest.TestCase):
         self.assertIn("冲突", self.b.sync()["sync"]["error"])
         self.assertEqual(self.b.snapshot()["pairings"][BOARD]["revision"], 2)
 
+    def test_cleared_ids_sync_and_keep_history(self):
+        changes = [dict(CONFIG, revision=2, polar_id=""),
+                   dict(CONFIG, revision=3, ring_id=""),
+                   dict(CONFIG, revision=4, polar_id="", ring_id="")]
+        for change in changes:
+            self.a.remember(BOARD, change)
+            self.a.sync()
+            self.assertEqual(self.b.sync()["pairings"][BOARD], change)
+        self.assertEqual([e["config"] for e in self.b.snapshot(True)["history"]], [CONFIG, *changes])
+
     def test_removed_board_keeps_history(self):
         self.b.sync(dict(self.b.snapshot(), roster={"numbers": {}}))
         data = self.a.sync()

@@ -48,8 +48,8 @@ function render(row) {
   value(cells[3], Number.isFinite(battery?.percent) ? battery.percent + '%' : '');
   cells[3].title = battery?.runtime_min != null ? battery.runtime_min + ' 分钟' : '';
   value(cells[4], state?.sd && (state.sd === 'ready' ? '正常' : '异常'));
-  value(cells[5], config?.polar_id);
-  value(cells[6], config?.ring_id);
+  value(cells[5], config?.polar_id || (config && '未绑定'));
+  value(cells[6], config?.ring_id || (config && '未绑定'));
   const ring = tr.querySelector('[data-op=battery]');
   const percent = row.percent ?? parseRingBattery(state, null, config?.ring_id).percent;
   ring.textContent = row.reading ? '查询中' : row.ringError ? '未读到' :
@@ -60,6 +60,13 @@ function render(row) {
     button.disabled = !!active && !(button.dataset.op === 'files' && job?.busy);
   }
   tr.querySelector('[data-op=check]').textContent = state ? '重查' : '查找';
+}
+
+function updatePairFields() {
+  for (const button of document.querySelectorAll('[data-clear]')) {
+    button.disabled = !$('#' + button.dataset.clear).value.trim();
+  }
+  $('#missing-pair').hidden = $('fieldset').disabled || !!($('#polar').value.trim() && $('#ring').value.trim());
 }
 
 function showEditor(row, fill = false) {
@@ -74,6 +81,7 @@ function showEditor(row, fill = false) {
     $('#polar').value = row.config?.polar_id || '';
     $('#ring').value = row.config?.ring_id || '';
   }
+  updatePairFields();
   if (row.busy) feedback(row.busy);
   else if (row.error) feedback(row.error, true);
   else if (locked) feedback('设备忙，无法修改', true);
@@ -354,6 +362,15 @@ $('#list').onclick = () => start(selected, 'list');
 $('#send').onclick = () => start(selected, selected.job.retry ? 'retry' : 'send');
 $('#reload').onclick = () => operate(selected, 'check');
 $('#identify').onclick = () => operate(selected, 'identify');
+$('#editor').oninput = updatePairFields;
+for (const button of document.querySelectorAll('[data-clear]')) {
+  button.onclick = () => {
+    const input = $('#' + button.dataset.clear);
+    input.value = '';
+    input.focus();
+    updatePairFields();
+  };
+}
 $('#editor').onsubmit = event => {
   event.preventDefault();
   try {
@@ -369,7 +386,10 @@ for (const button of document.querySelectorAll('[data-pick]')) {
     const row = selected;
     try {
       const { id } = await pickNearbySensorId(role);
-      if (selected === row) $('#' + role).value = id;
+      if (selected === row && mode === 'edit') {
+        $('#' + role).value = id;
+        updatePairFields();
+      }
     } catch (err) {
       if (err.name !== 'NotFoundError') feedback(err.message, true);
     }
@@ -421,6 +441,7 @@ function configKey(data) {
 
 function showSync(data) {
   const sync = data.sync;
+  $('#sync-ok').hidden = !sync?.sequence || !!sync.error || !!sync.pending;
   if (!sync) return;
   const notice = $('#sync-state');
   notice.textContent = sync.error ? (sync.sequence ? '使用本地缓存 · ' : '') + sync.error :
@@ -437,11 +458,13 @@ async function refreshTeam() {
     if (configKey(data) === key) return;
     // Never replace a draft or change the selected board under a user's cursor.
     if (document.querySelector('dialog[open]') || rows.some(row => row.busy || row.job?.busy || row.starting)) {
+      $('#sync-ok').hidden = true;
       $('#sync-state').textContent ||= '共享配置已更新，操作结束后刷新';
       return;
     }
     applySettings(data);
   } catch {
+    $('#sync-ok').hidden = true;
     $('#sync-state').textContent = '工作台连接中断，正在重连';
   }
 }

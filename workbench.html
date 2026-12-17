@@ -11,7 +11,7 @@
   <main>
     <header>
       <h1>M5 设备</h1>
-      <output id="count"></output>
+      <div class="summary"><output id="count"></output><span id="sync-ok" hidden>云盘已同步</span></div>
       <button id="settings" disabled>设置</button>
       <button id="batch" aria-haspopup="dialog" aria-controls="batch-dialog" disabled>批量传输</button>
       <button id="ring-all" aria-haspopup="dialog" aria-controls="ring-dialog" disabled>戒指电量全部查询</button>
@@ -45,10 +45,19 @@
     <form id="editor" hidden>
       <fieldset>
         <label for="polar">Polar H10</label>
-        <div><input id="polar" maxlength="8" spellcheck="false" autocomplete="off"><button type="button" data-pick="polar">选取</button></div>
+        <div>
+          <input id="polar" maxlength="8" placeholder="未绑定" spellcheck="false" autocomplete="off">
+          <button type="button" data-pick="polar">选取</button>
+          <button type="button" data-clear="polar" aria-label="清空 Polar H10">清空</button>
+        </div>
         <label for="ring">戒指</label>
-        <div><input id="ring" maxlength="32" spellcheck="false" autocomplete="off"><button type="button" data-pick="ring">选取</button></div>
+        <div>
+          <input id="ring" maxlength="32" placeholder="未绑定" spellcheck="false" autocomplete="off">
+          <button type="button" data-pick="ring">选取</button>
+          <button type="button" data-clear="ring" aria-label="清空戒指">清空</button>
+        </div>
       </fieldset>
+      <p id="missing-pair" hidden>两项都绑定后才能开始采集。</p>
       <footer>
         <button type="button" id="identify">响铃</button>
         <button type="button" id="reload">重读</button>

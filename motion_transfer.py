@@ -32,28 +32,94 @@ class Ring:
         self.sequence = 0
         self.queue = asyncio.Queue()
 
+    async def _send(self, op, payload):
+        self.sequence += 1
+        header = struct.pack("<BBBBI", 0x3a, op, 2, 0, self.sequence)
+        await self.client.write_gatt_char(RX, header + payload, response=False)
+        return bytes([0x3a, op | 128]) + header[2:]
+
+    async def _receive(self, expected):
+        while True:
+            reply = await self.queue.get()
+            if reply.startswith(expected) and len(reply) >= 10:
+                break
+        error, = struct.unpack_from("<h", reply, 8)
+        if error == -2:
+            raise LookupError("戒指中未找到对应场次")
+        if expected[1] == 0x94:
+            if error in (-134, -95):  # ENOTSUP on earlier capture firmware
+                raise NotImplementedError
+            if error in (-116, -110, -12):  # bounded burst deadline / TX queue full
+                raise TimeoutError
+        if error:
+            raise RuntimeError(f"戒指读取失败（{error}）")
+        return reply
+
     async def call(self, op, payload=b""):
         for attempt in range(3):
-            self.sequence += 1
-            header = struct.pack("<BBBBI", 0x3a, op, 2, 0, self.sequence)
-            expected = bytes([0x3a, op | 128]) + header[2:]
-            await self.client.write_gatt_char(RX, header + payload, response=False)
+            expected = await self._send(op, payload)
             try:
                 async with asyncio.timeout(5):
-                    while True:
-                        reply = await self.queue.get()
-                        if reply.startswith(expected) and len(reply) >= 10:
-                            break
+                    return await self._receive(expected)
             except TimeoutError:
                 if attempt < 2:
                     continue
                 raise TimeoutError("戒指读取超时")
-            error, = struct.unpack_from("<h", reply, 8)
-            if error == -2:
-                raise LookupError("戒指中未找到对应场次")
-            if error:
-                raise RuntimeError(f"戒指读取失败（{error}）")
-            return reply
+
+    async def _window(self, sid, pos, size, width, count):
+        return await self._send(20, struct.pack("<IIIBB", sid, pos, size, width, count))
+
+    @staticmethod
+    def _block(reply, sid, size, limit):
+        if not 23 < len(reply) <= 23 + limit:
+            raise ValueError("戒指数据长度异常")
+        identity, offset, total, status = struct.unpack_from("<IIIB", reply, 10)
+        if (identity, total, status) != (sid, size, 1):
+            raise ValueError("戒指记录已变化")
+        return offset, reply[23:]
+
+    async def blocks(self, sid, pos, size):
+        # ATT overhead (3) + capture response header (23). One transaction
+        # per burst, with a fresh ID on retry so late notifications are harmless.
+        width = min(221, self.client.mtu_size - 26)
+        if width < 1:
+            raise ValueError("戒指蓝牙 MTU 过小，请重新连接")
+        window, pending = 32, None
+        while pos < size and window:
+            expected = pending or await self._window(sid, pos, size, width, window)
+            pending = None
+            end = min(size, pos + width * window)
+            try:
+                while pos < end:
+                    async with asyncio.timeout(2):
+                        reply = await self._receive(expected)
+                    want = min(width, size-pos)
+                    offset, block = self._block(reply, sid, size, want)
+                    if offset != pos or len(block) != want:
+                        raise TimeoutError
+                    pos += len(block)
+                    yield block
+                    # The ring serializes commands. Queue just one burst ahead
+                    # after support is confirmed. Do not prefetch during recovery.
+                    if pending is None and window == 32 and end < size:
+                        pending = await self._window(sid, end, size, width, window)
+                window = min(32, window * 2)
+            except NotImplementedError:
+                break
+            except TimeoutError:
+                # Discard the speculative transaction. Late replies have old IDs.
+                pending = None
+                window //= 4
+
+        # Older firmware or repeated burst failures. Keep the validated prefix.
+        while pos < size:
+            want = min(180, width, size-pos)
+            reply = await self.call(5, struct.pack("<IIIH", sid, pos, size, want))
+            offset, block = self._block(reply, sid, size, want)
+            if offset != pos:
+                raise ValueError("戒指数据偏移异常")
+            pos += len(block)
+            yield block
 
     async def save(self, folder, meta, progress):
         sid = int(meta["ring_flash_id"])
@@ -71,16 +137,14 @@ class Ring:
             raise ValueError("戒指记录未完成或格式不符")
         part = folder / f"ring-{sid}-{size}.part"
         pos = part.stat().st_size if part.exists() else 0
+        start, started = pos, time.monotonic()
         with part.open("ab") as output:
-            while pos < size:
-                reply = await self.call(5, struct.pack("<IIIH", sid, pos, size, min(180, size-pos)))
-                block = reply[23:]
-                if (struct.unpack_from("<IIIB", reply, 10) != (sid, pos, size, status)
-                        or not 0 < len(block) <= min(180, size-pos)):
-                    raise ValueError("戒指数据偏移或长度异常")
+            async for block in self.blocks(sid, pos, size):
                 output.write(block)
                 pos += len(block)
-                progress(f"戒指 {pos * 100 // size}%")
+                elapsed = time.monotonic() - started
+                rate = f" · {(pos-start)/elapsed/1000:.1f} KB/s" if elapsed >= 0.5 else ""
+                progress(f"戒指 {pos * 100 // size}%{rate}")
         try:
             await asyncio.to_thread(validate_ring, part, meta)
         except ValueError:
@@ -310,24 +374,23 @@ async def transfer(manager, name, session, progress, label=None):
             await asyncio.sleep(0.35)
             async with manager.lock(ring):
                 for attempt in range(3):
-                    device = await manager.find(ring)
                     opts = {"address_type": "random", "use_cached_services": attempt == 0}
+                    device = None
                     try:
+                        device = await manager.ring_download_device(ring)
                         async with manager.sem:
-                            candidate = BleakClient(device, timeout=22, winrt=opts)
-                            await candidate.__aenter__()
-                            try:
+                            async with BleakClient(device, timeout=22, winrt=opts) as candidate:
+                                if candidate.name != ring:
+                                    raise BleakError("戒指编号不符")
                                 await Ring(candidate).save(folder, meta, progress)
-                            finally:
-                                await candidate.__aexit__(None, None, None)
                         break
                     except (TimeoutError, BleakError, OSError) as exc:
-                        # Only retry connect/setup failures before any ring bytes are lost;
-                        # preserve mid-download disconnects so resumable retry behavior stays intact.
-                        if attempt == 2 or isinstance(exc, ConnectionError):
-                            raise
                         if hasattr(manager, "nearby"):
                             manager.nearby.pop(ring, None)
+                        if device is not None:
+                            manager.device_cache.pop(device.address.upper(), None)
+                        if attempt == 2 or isinstance(exc, ConnectionError):
+                            raise
                         if attempt == 1 and hasattr(manager, "ring_addresses"):
                             for addr in [k for k, v in manager.ring_addresses.items() if v == ring]:
                                 manager.ring_addresses.pop(addr, None)

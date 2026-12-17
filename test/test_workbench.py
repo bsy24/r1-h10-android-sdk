@@ -21,6 +21,7 @@ import fixtures as ble
 
 class Peripheral(ble.Peer):
     is_connected = True
+    mtu_size = 247
     services = MagicMock()
 
     async def __aenter__(self):
@@ -71,6 +72,25 @@ class Peripheral(ble.Peer):
             payload = bytes([0])
         elif op == 4:
             payload = struct.pack("<IBBI", 19, 1, 8, len(self.ring))
+        elif op == 20:
+            if not getattr(self, "burst", False):
+                self.cb(None, header[:8] + struct.pack("<h", -134))
+                return
+            sid, offset, size, width, window = struct.unpack_from("<IIIBB", packet, 8)
+            assert sid == 19 and size == len(self.ring)
+            assert 0 < width <= min(221, self.mtu_size - 26) and 0 < window <= 32
+            self.offsets.append(offset)
+            for i in range(window):
+                if offset >= size:
+                    break
+                block = self.ring[offset:offset+width]
+                reply = header + struct.pack("<IIIB", sid, offset, size, 1) + block
+                if self.fault == "wrong_session":
+                    reply = reply[:10] + bytes(4) + reply[14:]
+                if self.fault != "gap" or i != 2 or len(self.offsets) != 1:
+                    self.cb(None, reply)
+                offset += len(block)
+            return
         else:
             assert op == 5
             sid, offset, size, count = struct.unpack_from("<IIIH", packet, 8)
@@ -92,6 +112,8 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         self.peer = Peripheral()
+        self.peer.name = "RR_0417"
+        self.peer.address = "AA:BB:CC:DD:EE:FF"
         self.peer.deleted = []
         self.peer.opens = []
         self.peer.data = {"session.txt": (fixture.meta + "ring_id=0417\nring_flash_id=19\n").encode(),
@@ -100,6 +122,7 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         self.peer.offsets = []
         self.peer.interrupt = False
         self.manager = server.BleManager.__new__(server.BleManager)
+        self.manager.device_cache = {}
         self.manager.sem = asyncio.Semaphore(2)
         self.manager.batch_slots = asyncio.Semaphore(2)
         self.manager.locks = {}
@@ -124,6 +147,47 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
                                           "2026-12-16" if action == "send" else None)
         await asyncio.gather(*self.manager.tasks)
         return self.manager.jobs[ble.NAME]
+
+    async def test_ring_burst_gap_stale_packets_resume_and_small_mtu(self):
+        self.peer.ring = bytes(range(256)) * 133
+        self.peer.burst = True
+        self.peer.fault = "gap"
+        self.peer.mtu_size = 185
+        r = motion.Ring(self.peer)
+        await self.peer.start_notify(motion.TX, lambda _, data: r.queue.put_nowait(data))
+        data = b"".join([b async for b in r.blocks(19, 71, len(self.peer.ring))])
+        self.assertEqual(data, self.peer.ring[71:])
+        self.assertEqual(self.peer.offsets[:3], [71, 71+32*159, 71+2*159])
+        self.assertLess(r.sequence, 12)
+
+    async def test_ring_download_reuses_discovery_and_rejects_wrong_peer(self):
+        self.manager.nearby = {}
+        self.manager.ring_addresses = {"AA:BB:CC:DD:EE:FF": "RR_0417"}
+        self.manager.find.return_value = "AA:BB:CC:DD:EE:FF"
+        with patch.object(server.BleakScanner, "find_device_by_address", new=AsyncMock(return_value=self.peer)) as scan:
+            for _ in range(2):
+                self.assertIs(await self.manager.ring_download_device("RR_0417"), self.peer)
+            scan.assert_awaited_once()
+            self.peer.name = "RR_0422"
+            await self.job("list")
+            self.assertIn("编号不符", (await self.job("send"))["error"])
+            self.assertFalse(self.manager.device_cache)
+            self.cloud.upload.assert_not_called()
+
+    async def test_ring_burst_rejects_wrong_session(self):
+        self.peer.burst = True
+        self.peer.fault = "wrong_session"
+        await self.job("list")
+        self.assertIn("记录已变化", (await self.job("send"))["error"])
+        self.cloud.upload.assert_not_called()
+        self.assertFalse(self.peer.deleted)
+
+    async def test_ring_burst_rfc4_end_to_end(self):
+        self.peer.burst = True
+        await self.job("list")
+        self.assertIn("remote", await self.job("send"))
+        self.assertEqual(self.peer.offsets, list(range(0, len(self.peer.ring), 221*32)))
+        self.assertEqual((self.root / ble.NAME / ble.SESSION / "ring.rfc4").read_bytes(), self.peer.ring)
 
     async def test_encrypted_m5_and_interrupted_ring_then_cloud_retry(self):
         self.assertEqual((await self.job("list"))["sessions"], [ble.SESSION])

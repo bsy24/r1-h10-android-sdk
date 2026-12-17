@@ -40,9 +40,9 @@ function render(row) {
   mark.className = 'status ' + (checking ? 'busy' : row.note === '查找失败' ? 'bad' : state ? 'ok' : '');
   mark.title = row.note === '查找失败' ? error : state?.firmware || '';
   const files = tr.querySelector('[data-op=files]');
-  files.textContent = job?.busy ? job.text : '传输';
+  files.textContent = job?.busy ? job.text.split(' · ')[0] : '传输';
   const warning = Object.values(job?.details || {}).find(info => info.receipt?.cleanup_error)?.receipt.cleanup_error;
-  files.title = job?.error || warning || '';
+  files.title = job?.busy ? job.text : job?.error || warning || '';
   files.classList.toggle('bad', !!warning || (!!job?.error && !job.offline));
   const battery = state?.battery;
   value(cells[3], Number.isFinite(battery?.percent) ? battery.percent + '%' : '');

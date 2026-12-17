@@ -205,6 +205,8 @@ class BleManager:
                         return
                     if name.startswith(("Capsule-", "RR_")):
                         devices[name] = device
+                        if name.startswith("RR_"):
+                            self.device_cache[device.address.upper()] = device
                 async with BleakScanner(accept):
                     await asyncio.sleep(3)
                 self.nearby = devices
@@ -216,6 +218,20 @@ class BleManager:
             if mapped == name:
                 return addr
         return None
+
+    async def ring_download_device(self, name):
+        target = await self.find(name)
+        if not isinstance(target, str):
+            return target
+        # A bare address makes Bleak scan again on every connect. Save the
+        # matching Windows device object and invalidate it on connection errors.
+        key = target.upper()
+        if key not in self.device_cache:
+            device = await BleakScanner.find_device_by_address(target, timeout=22)
+            if device is None:
+                raise BleakError("未发现 " + name)
+            self.device_cache[key] = device
+        return self.device_cache[key]
 
     async def find(self, name):
         if name not in self.nearby or time.monotonic() - self.scanned > 90:
@@ -664,6 +680,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "local_ble": True,
                 "workbench": 1,
+                "ring_read_window": 32,
                 "concurrency": BLE.concurrency if BLE else POOL_CONCURRENCY,
             })
             return

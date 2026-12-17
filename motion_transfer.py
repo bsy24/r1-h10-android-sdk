@@ -11,6 +11,7 @@ import time
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from bleak import BleakClient
+from bleak.exc import BleakError
 
 from motion_cloud import Cloud
 from workbench_settings import sport_name
@@ -308,22 +309,29 @@ async def transfer(manager, name, session, progress, label=None):
             progress("连接 " + ring)
             await asyncio.sleep(0.35)
             async with manager.lock(ring):
-                for attempt in range(2):
+                for attempt in range(3):
                     device = await manager.find(ring)
                     opts = {"address_type": "random", "use_cached_services": attempt == 0}
                     try:
-                        async with manager.sem, BleakClient(device, timeout=22, winrt=opts) as client:
-                            await Ring(client).save(folder, meta, progress)
+                        async with manager.sem:
+                            candidate = BleakClient(device, timeout=22, winrt=opts)
+                            await candidate.__aenter__()
+                            try:
+                                await Ring(candidate).save(folder, meta, progress)
+                            finally:
+                                await candidate.__aexit__(None, None, None)
                         break
-                    except TimeoutError:
-                        if attempt == 1:
+                    except (TimeoutError, BleakError, OSError) as exc:
+                        # Only retry connect/setup failures before any ring bytes are lost;
+                        # preserve mid-download disconnects so resumable retry behavior stays intact.
+                        if attempt == 2 or isinstance(exc, ConnectionError):
                             raise
                         if hasattr(manager, "nearby"):
                             manager.nearby.pop(ring, None)
-                        if hasattr(manager, "ring_addresses"):
+                        if attempt == 1 and hasattr(manager, "ring_addresses"):
                             for addr in [k for k, v in manager.ring_addresses.items() if v == ring]:
                                 manager.ring_addresses.pop(addr, None)
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(0.6)
     progress("打包")
     await asyncio.to_thread(archive, folder, offline, label)
     return await upload(manager, folder, label, progress)

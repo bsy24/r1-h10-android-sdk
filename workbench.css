@@ -122,6 +122,7 @@ td button[data-op=files] { max-width: 120px; overflow: hidden }
 .batch-item > span { text-align: right; overflow-wrap: anywhere; max-width: 70%; white-space: pre-line }
 .batch-item > strong { font-weight: 500 }
 #batch-dialog footer { margin-top: 16px }
+#cleanup-note, #batch-cleanup-note { margin: 12px 0 0; font-size: 13px; line-height: 1.5 }
 #files .repair-option, #batch-dialog .repair-option {
   display: flex; align-items: center; gap: 8px; margin: 12px 0 0; line-height: 1.5;
   font-size: 13px; color: var(--muted); cursor: pointer;

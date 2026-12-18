@@ -398,6 +398,9 @@ class BleManager:
                "sessions": previous.get("sessions", []) if session else []}
         if session:
             archives = previous.get("archives", {}) if action == "retry" else {}
+            if action == "retry":
+                for field in ("m5_hashes", "ring_sources"):
+                    job[field] = dict(previous.get(field, {}))
             job.update(labels=labels, attempts={}, failures={}, archives=archives, library=pinned_id(),
                        repair=repair is True, unpaired=[], text="排队中")
         if action == "batch":
@@ -672,6 +675,7 @@ class Handler(BaseHTTPRequestHandler):
                 "local_ble": True,
                 "workbench": 1,
                 "ring_read_window": 32,
+                "ring_cleanup": 1,
                 "auto_resume": True,
                 "concurrency": BLE.concurrency if BLE else POOL_CONCURRENCY,
             })

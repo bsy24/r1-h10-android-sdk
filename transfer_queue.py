@@ -133,7 +133,11 @@ class TransferQueue:
                 self.save()
 
     async def process(self, name, job):
-        todo = [s for s in job["labels"] if not job["details"][s].get("receipt")]
+        def pending(sid):
+            receipt = job["details"][sid].get("receipt")
+            return not receipt or receipt.get("ring_pending", {}).get("job") == job["id"]
+
+        todo = [s for s in job["labels"] if pending(s)]
         if not todo:
             job.update(text="已上传", receipt=job["details"][job["session"]]["receipt"])
             return
@@ -159,7 +163,13 @@ class TransferQueue:
                         progress("连接中")
                         if job["library"] != pinned_id():
                             raise ValueError("云盘资料库已变更，请核对后重新选择")
-                        if job["action"] == "retry" or sid in job["archives"]:
+                        receipt = job["details"][sid].get("receipt")
+                        if receipt:
+                            import ring_cleanup
+                            await ring_cleanup.complete(self.manager, motion.CACHE / name / sid,
+                                                        job, receipt, progress)
+                            result = {"remote": receipt["remote"], "receipt": receipt}
+                        elif job["action"] == "retry" or sid in job["archives"]:
                             result = await motion.upload(self.manager, motion.CACHE / name / sid, label, progress)
                         else:
                             result = await motion.transfer(self.manager, name, sid, progress, label)
@@ -168,8 +178,8 @@ class TransferQueue:
                     job["details"][sid] = dict(job["details"][sid], receipt=receipt)
                     job["failures"].pop(sid, None)
                     job["attempts"].pop(sid, None)
-                    job["text"] = ("已上传并清理" if receipt.get("cleared") else
-                                   "已上传，清理待确认" if receipt.get("cleanup_error") else "已上传")
+                    job["text"] = ("已上传，清理待确认" if receipt.get("cleanup_error") or receipt.get("ring_cleanup_error")
+                                   else "已上传并清理" if receipt.get("cleared") else "已上传")
                 except Exception as exc:
                     if job.get("stopping"):
                         return
@@ -180,7 +190,8 @@ class TransferQueue:
                         job["attempts"][sid] = job["attempts"].get(sid, 0) + 1
                         again.append(sid)
                         self.save()
-                    elif len(job["labels"]) == 1 and job["text"] in ("上传云盘", "校验云端文件"):
+                    elif (len(job["labels"]) == 1 and not job["details"][sid].get("receipt")
+                          and job["text"] in ("上传云盘", "校验云端文件")):
                         job["retry"] = sid
             todo = again
             if todo and not job.get("stopping"):

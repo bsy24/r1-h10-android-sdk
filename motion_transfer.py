@@ -1,7 +1,8 @@
-"""Capsule + R1 download, verified cloud upload and per-record M5 SD cleanup."""
+"""Capsule + R1 download, verified cloud upload and per-record SD and Flash cleanup."""
 import asyncio
 import hashlib
 import json
+import os
 from contextlib import suppress, asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -27,6 +28,10 @@ RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 
+class MissingRingRecord(LookupError):
+    """The ring explicitly returned -ENOENT."""
+
+
 class Ring:
     def __init__(self, client):
         self.client = client
@@ -47,7 +52,9 @@ class Ring:
                 break
         error, = struct.unpack_from("<h", reply, 8)
         if error == -2:
-            raise LookupError("戒指中未找到对应场次")
+            raise MissingRingRecord("戒指中未找到对应场次")
+        if expected[1] == 0x95 and error:
+            raise ValueError(f"戒指拒绝清理（{error}），请核对固件及设备授权")
         if expected[1] == 0x94:
             if error in (-134, -95):  # ENOTSUP on earlier capture firmware
                 raise NotImplementedError
@@ -232,7 +239,10 @@ def label_for(info, sport, day):
 def save_receipt(folder, receipt):
     path = folder / "uploaded.json"
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")
+    with tmp.open("w", encoding="utf-8") as out:
+        json.dump(receipt, out, ensure_ascii=False, indent=2)
+        out.flush()
+        os.fsync(out.fileno())
     tmp.replace(path)
 
 
@@ -366,37 +376,46 @@ async def file_link(manager, name, progress):
                     await asyncio.wait_for(job.board.call("files.close"), 3)
 
 
-async def download_ring(manager, job, ring, folder, meta, progress):
+async def with_ring(manager, job, ring, folder, progress, action, *, cleanup=False):
     async with manager.lock(ring), manager.ring_slot:
         attempts = job["attempts"].get(folder.name, 0)
-        address = ring_recovery.known_address(manager, ring)
+        sources = job.setdefault("ring_sources", {})
+        address = sources.get(folder.name) or ring_recovery.known_address(manager, ring)
         for attempt in range(3):
-            progress("连接 " + ring)
+            progress(("核对戒指 Flash · " if cleanup else "连接 ") + ring)
             opts = {"address_type": "random", "use_cached_services": attempt == 0}
             device = None
             try:
                 mac = None
                 if address and attempt != 2:
                     mac = await ring_recovery.resolve(manager, job, ring, address, progress,
-                                                      check_conflict=bool(attempt or attempts))
+                                                      check_conflict=not cleanup and bool(attempt or attempts))
                 if mac is not None:
                     client = ring_recovery.direct_client(BleakClient, address, mac, opts)
                 else:
                     device = await manager.ring_download_device(ring, fresh=attempt == 2)
                     client = BleakClient(device, timeout=32, winrt=opts)
                 async with manager.sem, client as candidate:
-                    if candidate.name != ring:
+                    if candidate.name != ring or (address and candidate.address.upper() != address):
                         raise ValueError("戒指编号不符")
                     if not all(candidate.services.get_characteristic(uuid) for uuid in (RX, TX)):
                         raise BleakError("未找到戒指数据服务 " + ring)
-                    await Ring(candidate).save(folder, meta, progress)
+                    await action(Ring(candidate))
+                    if not cleanup:
+                        sources[folder.name] = candidate.address.upper()
                 return
             except (TimeoutError, BleakError, OSError, LookupError, ValueError) as exc:
                 getattr(manager, "nearby", {}).pop(ring, None)
                 manager.device_cache.pop(device.address.upper() if device else address, None)
-                if attempt == 2 or isinstance(exc, (ConnectionError, ValueError, InterruptedError)):
+                if (attempt == 2 or isinstance(exc, (ValueError, InterruptedError))
+                        or (not cleanup and isinstance(exc, ConnectionError))):
                     raise
                 await asyncio.sleep(0.6)
+
+
+async def download_ring(manager, job, ring, folder, meta, progress):
+    await with_ring(manager, job, ring, folder, progress,
+                    lambda peer: peer.save(folder, meta, progress))
 
 
 async def transfer(manager, name, session, progress, label=None):
@@ -446,6 +465,7 @@ async def transfer(manager, name, session, progress, label=None):
 
 async def upload(manager, folder, label, progress):
     from sd_cleanup import archive_hashes, clear_verified
+    import ring_cleanup
     progress("上传云盘")
     path = folder.parent / f"{folder.parent.name}_{folder.name}.zip"
     notes, frames, archive_digest = await asyncio.to_thread(archive_hashes, path, folder.name)
@@ -460,14 +480,27 @@ async def upload(manager, folder, label, progress):
         raise ValueError("该片段已排除上传")
     if notes != label["sha"]:
         raise ValueError("本机压缩包与采集记录不符")
+    sid = folder.name
+    if task["labels"].get(sid) != label or task["session"] != sid:
+        raise ValueError("当前任务与所选记录不符")
+    target = await asyncio.to_thread(ring_cleanup.archive_target, path, sid, label,
+                                     task["details"][sid].get("ring"))
     cloud = await asyncio.to_thread(Cloud)
-    remote = await asyncio.to_thread(cloud.upload, path, label["sport"], label["day"], progress)
+    if task["library"] and task["library"] != cloud.library:
+        raise ValueError("云盘资料库已变更")
+    remote = await asyncio.to_thread(cloud.upload, path, label["sport"], label["day"], progress, archive_digest)
+    if remote != ring_cleanup.LIBRARY + ring_cleanup.remote_path(path, label):
+        raise ValueError("云端回执路径与所选记录不符")
     if archive_digest != await asyncio.to_thread(sha256, path):
         raise ValueError("上传期间本机压缩包发生变化")
-    receipt = dict(label, remote=remote, frames_sha=frames)
+    receipt = dict(label, remote=remote, frames_sha=frames, archive_sha=archive_digest, library=cloud.library)
+    if target:
+        receipt["ring_pending"] = {"job": task["id"]}
     save_receipt(folder, receipt)
     progress("清理 SD 卡")
     try:
+        if task.get("stopping") or task["library"] != pinned_id():
+            raise ValueError("已停止清理")
         await clear_verified(manager, folder.parent.name, folder.name, (notes, frames),
                              single=label.get("calibrations") == 1)
         receipt["cleared"] = True
@@ -475,4 +508,7 @@ async def upload(manager, folder, label, progress):
         receipt["cleanup_error"] = (str(exc) or "未确认清理结果，请重新读取 SD 卡")[:140]
     with suppress(OSError):
         save_receipt(folder, receipt)
+    if target:
+        task["details"][sid]["receipt"] = receipt
+        await ring_cleanup.complete(manager, folder, task, receipt, progress, target)
     return {"remote": remote, "receipt": receipt}

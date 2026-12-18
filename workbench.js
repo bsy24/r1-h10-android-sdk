@@ -1,7 +1,7 @@
 import { configurationLocked, parseRingBattery, runBoundedPool, validateConfig } from './protocol.js';
 import { pickNearbySensorId, readRingBatteryLocal } from './transport.js';
 import { setupSettings, setupRingQuery, setupCard } from './preferences.js';
-import { setupBatch, progressText } from './batch.js';
+import { setupBatch, progressText, cleanupWarning, uploadedText } from './batch.js';
 
 const $ = selector => document.querySelector(selector);
 const dialog = $('#device-dialog');
@@ -41,7 +41,7 @@ function render(row) {
   mark.title = row.note === '查找失败' ? error : state?.firmware || '';
   const files = tr.querySelector('[data-op=files]');
   files.textContent = job?.busy ? job.text.split(' · ')[0] : '传输';
-  const warning = Object.values(job?.details || {}).find(info => info.receipt?.cleanup_error)?.receipt.cleanup_error;
+  const warning = Object.values(job?.details || {}).map(info => cleanupWarning(info.receipt)).find(Boolean);
   files.title = job?.busy ? job.text : job?.error || warning || '';
   files.classList.toggle('bad', !!warning || (!!job?.error && !job.offline));
   const battery = state?.battery;
@@ -241,6 +241,7 @@ function changeRecord() {
   const receipt = info.receipt;
   const pending = job.retry || job.busy ? job.label : null;
   $('#classification').hidden = !$('#session').value || !!receipt;
+  $('#cleanup-note').hidden = !$('#session').value || !!receipt || !!job.busy;
   const sport = $('#sport');
   sport.replaceChildren(new Option('请选择运动种类', ''), ...sports.map(s => new Option(s,s)));
   if (pending && !sports.includes(pending.sport)) sport.add(new Option(pending.sport,pending.sport));
@@ -257,10 +258,10 @@ function changeRecord() {
   $('#stop-transfer').disabled = !!job.stopping;
   if (job.busy) feedback(progressText(job));
   else if (receipt) {
-    if (job.offline) feedback('未连上 M5，仅显示本机上传记录');
-    else if (receipt.cleanup_error) feedback('已上传，SD 卡清理待确认 · ' + receipt.cleanup_error, true);
+    if (job.offline) feedback('未连上 M5，仅显示本机上传记录 · ' + uploadedText(receipt), !!cleanupWarning(receipt));
+    else if (cleanupWarning(receipt)) feedback(uploadedText(receipt), true);
     else if (receipt.calibrations === 1 && !receipt.cleared) feedback('已上传，SD 卡原件已保留');
-    else feedback(receipt.cleared ? '已上传并清理 SD 卡' : '已上传');
+    else feedback(uploadedText(receipt));
     const path = document.createElement('small');
     path.textContent = receipt.remote.slice(0,receipt.remote.lastIndexOf('/')+1);
     $('#feedback').append(path);

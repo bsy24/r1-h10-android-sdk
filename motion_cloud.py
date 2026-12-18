@@ -103,7 +103,7 @@ class Cloud:
             raise ValueError("日期无效")
         return self.ensure_dir(self.ensure_dir("/", sport_name(sport)), day)
 
-    def upload(self, path, sport, day, progress):
+    def upload(self, path, sport, day, progress, expected_sha=None):
         directory = self.directory(sport, day)
         remote = directory + "/" + path.name
         found = any(e["name"] == path.name for e in self.api("dir/", p=directory))
@@ -116,14 +116,14 @@ class Cloud:
                 if res.json()[0]["name"] != path.name:
                     raise RuntimeError("云盘文件名冲突")
         progress("校验云端文件")
-        self.verify(path, remote)
+        self.verify(path, remote, expected_sha)
         return LIBRARY + remote
 
-    def verify(self, path, remote):
+    def verify(self, path, remote, expected_sha=None):
         link = self.api("file/", p=remote)
         with path.open("rb") as file, self.request(link, stream=True) as res:
             check = hashlib.sha256()
             for block in res.iter_content(256 * 1024):
                 check.update(block)
-            if digest(file) != check.digest():
+            if digest(file) != check.digest() or (expected_sha is not None and check.hexdigest() != expected_sha):
                 raise RuntimeError("云盘同名文件校验不符，已保留本地副本")

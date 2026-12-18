@@ -13,6 +13,19 @@ const next = $('#batch-next');
 const stop = $('#batch-stop');
 const repair = $('#batch-repair');
 
+export function cleanupWarning(receipt) {
+  return [receipt?.cleanup_error && 'SD 卡 · ' + receipt.cleanup_error,
+    receipt?.ring_cleanup_error && '戒指 Flash · ' + receipt.ring_cleanup_error,
+    receipt?.ring_pending && '戒指 Flash · 清理待确认'].filter(Boolean).join('；');
+}
+
+export function uploadedText(receipt) {
+  const warning = cleanupWarning(receipt);
+  const cleared = [receipt.cleared && 'SD 卡', receipt.ring_cleared && '戒指 Flash'].filter(Boolean);
+  const status = cleared.length ? '已上传并清理 ' + cleared.join(' 和 ') : '已上传';
+  return warning ? status + '，清理待确认 · ' + warning : status;
+}
+
 export function progressText(job) {
   const seconds = job.retry_at ? Math.max(0, Math.ceil(job.retry_at - Date.now()/1000)) : 0;
   const fixed = job.unpaired?.length ? ' · 已解除本机配对 ' + job.unpaired.join('、') : '';
@@ -64,6 +77,7 @@ export function setupBatch({ rows, categories, today, recordTitle, render, syncJ
     next.hidden = false;
     back.hidden = phase === 'devices';
     repair.parentElement.hidden = phase !== 'review';
+    $('#batch-cleanup-note').hidden = phase !== 'review';
     stop.hidden = phase !== 'sending';
     stop.disabled = submitting;
     sport.disabled = day.disabled = phase !== 'devices';
@@ -160,18 +174,21 @@ export function setupBatch({ rows, categories, today, recordTitle, render, syncJ
       }
       finished++;
       const receipts = (job?.batch || []).map(id => job.details[id].receipt);
-      const warning = receipts.find(r => r?.cleanup_error)?.cleanup_error;
+      const warning = receipts.some(cleanupWarning);
       if (warning && !error) warnings++;
       if (error) failed++;
       status.classList.toggle('bad', !!error || !!warning);
       if (error && n > 1 && job.failures) {
         const failures = Object.entries(job.failures).map(([id, reason]) =>
           '记录 ' + (job.sessions.indexOf(id) + 1) + ' · ' + reason);
-        status.textContent = ['已上传 ' + done + '/' + n, ...failures].join('\n');
+        status.textContent = ['已上传 ' + done + '/' + n, ...failures,
+          ...receipts.map(cleanupWarning).filter(Boolean)].join('\n');
       } else if (warning && !error) {
-        status.textContent = '已上传，清理待确认 · ' + warning;
+        status.textContent = receipts.map((r,i) => cleanupWarning(r) &&
+          job.batch[i] + ' · ' + uploadedText(r)).filter(Boolean).join('\n');
       } else if (sending && !error && receipts.length && receipts.every(r => r?.cleared)) {
-        status.textContent = '已上传并清理 SD 卡';
+        const rings = receipts.filter(r => r.ring_cleared).length;
+        status.textContent = '已上传并清理 SD 卡' + (rings ? ' · 戒指 Flash 已清理 ' + rings + ' 条' : '');
       } else if (sending && !error && receipts.some(r => r?.calibrations === 1 && !r.cleared)) {
         status.textContent = '已上传，单次校准原件已保留';
       } else {

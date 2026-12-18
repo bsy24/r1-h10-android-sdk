@@ -73,6 +73,7 @@
         <label for="day">采集日期</label>
         <input type="date" id="day" max="9999-12-31" required>
       </div>
+      <p id="cleanup-note" hidden>云端校验通过后，将自动清理所选记录对应的 SD 卡和戒指 Flash 文件。请保持设备在线。</p>
       <label class="repair-option"><input type="checkbox" id="repair" checked>确认蓝牙共享冲突时，自动解除本机与该戒指的 Windows 配对</label>
       <footer><button id="card">清理 SD 卡</button><button id="list">重新读取</button><button id="stop-transfer" hidden>停止重试</button><button class="primary" id="send">上传至清华云盘</button></footer>
     </section>
@@ -100,6 +101,7 @@
       <output id="batch-count"></output>
     </div>
     <div id="batch-items"></div>
+    <p id="batch-cleanup-note" hidden>逐条回读云端文件，校验通过后自动清理对应的 SD 卡和戒指 Flash 文件。请保持设备在线。</p>
     <label class="repair-option" hidden><input type="checkbox" id="batch-repair" checked>确认蓝牙共享冲突时，自动解除本机与对应戒指的 Windows 配对</label>
     <footer>
       <button id="batch-stop" hidden>停止重试</button>

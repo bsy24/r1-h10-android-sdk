@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import local_ble_server as server
 import motion_cloud
 import motion_transfer as motion
+import ring_cleanup
 import sd_cleanup as card
 import workbench_settings as settings
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -66,12 +67,40 @@ class Peripheral(ble.Peer):
 
     async def write_gatt_char(self, uuid, packet, response):
         assert uuid == motion.RX and not response
+        if packet == b"\x2a\x01":
+            version = getattr(self, "version", b"RG101_1.00.033-20261218-100101.zip")
+            self.cb(None, b"\x2a\x02\x01\x02" + bytes(5) + bytes([len(version)]) + version)
+            self.checking = True
+            return
         op = packet[1]
         header = bytes((58, op | 128)) + packet[2:8] + bytes(2)
         if op == 12:
-            payload = bytes([0])
+            payload = bytes([int(self.checking and self.fault == "active")]) + bytes(28)
         elif op == 4:
-            payload = struct.pack("<IBBI", 19, 1, 8, len(self.ring))
+            entries = [(8, 2, 7, 100, 0, 500)]
+            if not self.removed:
+                entries.append((19, 1, 8, len(self.ring), 0, 900))
+            if self.checking and self.fault == "duplicate":
+                entries.append(entries[-1])
+            if self.removed and self.fault == "changed_directory":
+                entries.clear()
+            if packet[8] >= len(entries):
+                self.cb(None, header[:8] + struct.pack("<h", -2))
+                return
+            payload = struct.pack("<IBBIqI", *entries[packet[8]])
+        elif op == 21:
+            from cryptography.hazmat.primitives import hashes
+            from cryptography.hazmat.primitives.asymmetric import ec, utils
+            fields = packet[8:24]
+            self.flash_commands.append(fields)
+            assert len(packet) == 88 and not self.removed
+            assert struct.unpack("<IIQ", fields) == (19, len(self.ring), struct.unpack_from("<Q", self.ring, 28)[0])
+            signature = utils.encode_dss_signature(int.from_bytes(packet[24:56],"big"), int.from_bytes(packet[56:],"big"))
+            ble.KEY.public_key().verify(signature, b"RFC4DEL1" + fields, ec.ECDSA(hashes.SHA256()))
+            self.removed = True
+            if self.fault == "lost_ack":
+                raise ConnectionError("disconnect")
+            payload = fields
         elif op == 20:
             if not getattr(self, "burst", False):
                 self.cb(None, header[:8] + struct.pack("<h", -134))
@@ -95,11 +124,14 @@ class Peripheral(ble.Peer):
             assert op == 5
             sid, offset, size, count = struct.unpack_from("<IIIH", packet, 8)
             assert sid == 19 and size == len(self.ring)
-            self.offsets.append(offset)
+            if not self.checking:
+                self.offsets.append(offset)
             if offset and self.interrupt:
                 self.interrupt = False
                 raise ConnectionError("disconnect")
             payload = struct.pack("<IIIB", sid, offset, size, 1) + self.ring[offset:offset+count]
+            if self.checking and self.fault == "wrong_key":
+                payload = payload[:41] + bytes(8) + payload[49:]
         self.cb(None, header + payload)
 
 
@@ -115,6 +147,8 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         self.peer.name = "RR_0417"
         self.peer.address = "AA:BB:CC:DD:EE:FF"
         self.peer.deleted = []
+        self.peer.flash_commands = []
+        self.peer.removed = self.peer.checking = False
         self.peer.opens = []
         self.peer.data = {"session.txt": (fixture.meta + "ring_id=0417\nring_flash_id=19\n").encode(),
                           "frames.bin": (fixture.d / "frames.bin").read_bytes()}
@@ -136,7 +170,8 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         self.manager.card_progress = {}
         self.manager.tasks = set()
         self.cloud = MagicMock()
-        self.cloud.upload.return_value = "motion_collection/day/ok.zip"
+        self.cloud.library = motion.pinned_id() or "test"
+        self.cloud.upload.side_effect = self.cloud_path
         for ctx in (patch.object(motion, "CACHE", self.root),
                     patch.object(motion, "BleakClient", return_value=self.peer),
                     patch.object(motion, "Board", side_effect=lambda x: x),
@@ -144,6 +179,10 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
                     patch.object(motion, "Cloud", return_value=self.cloud)):
             ctx.start()
             self.addCleanup(ctx.stop)
+
+    @staticmethod
+    def cloud_path(path, sport, day, *_):
+        return f"motion_collection/{sport}/{day}/{path.name}"
 
     async def job(self, action):
         await self.manager.start_transfer(ble.NAME, action, ble.SESSION, "射箭" if action == "send" else None,
@@ -210,12 +249,12 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         await self.wait_retry()
         self.assertFalse(self.peer.deleted)
         snapshot = self.journal.read_bytes()
-        self.cloud.upload.side_effect = None
+        self.cloud.upload.side_effect = self.cloud_path
         self.manager.find.reset_mock()
         with patch.object(motion, "archive", side_effect=AssertionError("repack")):
             await self.restart()
             await asyncio.wait_for(asyncio.gather(*self.manager.tasks), 4)
-        self.manager.find.assert_awaited_once_with(ble.NAME)  # verified cleanup only
+        self.assertEqual([c.args[0] for c in self.manager.find.await_args_list], [ble.NAME, self.peer.name])
         self.assertEqual(self.peer.deleted, [ble.SESSION])
         self.journal.write_bytes(snapshot)
         await self.restart()
@@ -395,9 +434,10 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.peer.offsets[:3], [0, 180, 180])
         self.manager.find.assert_awaited_with("RR_0417")
         self.manager.find.reset_mock()
-        self.cloud.upload.side_effect = None
+        self.cloud.upload.side_effect = self.cloud_path
         self.assertIn("remote", await self.job("retry"))
-        self.manager.find.assert_awaited_once_with(ble.NAME)
+        self.assertEqual([c.args[0] for c in self.manager.find.await_args_list], [ble.NAME, self.peer.name])
+        self.assertTrue(self.peer.removed)
         self.assertEqual(self.peer.deleted, [ble.SESSION])
         with ZipFile(self.cloud.upload.call_args.args[0]) as z:
             label = json.loads(z.read(ble.SESSION + "/activity.json"))
@@ -423,7 +463,7 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         await self.job("list")
         def change_card(*args):
             self.peer.data["frames.bin"] += b"changed"
-            return "motion_collection/test.zip"
+            return self.cloud_path(*args)
         self.cloud.upload.side_effect = change_card
         job = await self.job("send")
         self.assertIn("cleanup_error",job["receipt"])
@@ -439,12 +479,143 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         with patch.object(motion,"save_receipt",side_effect=OSError("no space")):
             self.assertIn("no space", (await submit())["error"])
         self.assertFalse(self.peer.deleted)
+        self.assertFalse(self.peer.flash_commands)
         listing = await self.job("list")
         result = await submit()
         self.assertEqual(self.peer.deleted,[ble.SESSION])
         self.assertTrue(result["details"][ble.SESSION]["receipt"]["cleared"])
+        self.assertTrue(result["details"][ble.SESSION]["receipt"]["ring_cleared"])
         self.assertTrue((self.root / ble.NAME / ble.SESSION / "frames.bin").is_file())
         self.assertTrue((self.root / ble.NAME / ble.SESSION / "ring.rfc4").is_file())
+
+    async def test_cloud_mismatch_preserves_all_files(self):
+        await self.job("list")
+        self.cloud.upload.side_effect = RuntimeError("云盘同名文件校验不符")
+        result = await self.job("send")
+        self.assertIn("校验不符", result["error"])
+        self.assertFalse(self.peer.deleted or self.peer.flash_commands)
+        self.assertFalse((self.root / ble.NAME / ble.SESSION / "uploaded.json").exists())
+
+    async def test_wrong_remote_path_never_deletes(self):
+        await self.job("list")
+        self.cloud.upload.side_effect = lambda *_: "motion_collection/wrong.zip"
+        self.assertIn("回执路径", (await self.job("send"))["error"])
+        self.assertFalse(self.peer.deleted or self.peer.flash_commands)
+
+    async def test_legacy_ring_never_uses_unsigned_delete(self):
+        await self.job("list")
+        self.peer.version = b"RG101_1.00.032-20261217-100101.zip"
+        result = await self.job("send")
+        self.assertTrue(result["receipt"]["cleared"])
+        self.assertIn("1.00.033", result["receipt"]["ring_cleanup_error"])
+        self.assertFalse(self.peer.flash_commands)
+
+    async def test_changed_or_busy_flash_never_deleted(self):
+        for fault in ("wrong_key", "active", "duplicate"):
+            with self.subTest(fault=fault):
+                self.peer.fault = fault
+                self.peer.checking = False
+                await self.job("list")
+                result = await self.job("send")
+                self.assertIn("ring_cleanup_error", result["receipt"])
+                self.assertNotIn("ring_cleared", result["receipt"])
+                self.assertFalse(self.peer.flash_commands)
+                (self.root / ble.NAME / ble.SESSION / "uploaded.json").unlink()
+
+    async def test_lost_ack_rechecks_directory_without_resending(self):
+        await self.job("list")
+        self.peer.fault = "lost_ack"
+        result = await self.job("send")
+        self.assertTrue(result["receipt"]["ring_cleared"])
+        self.assertEqual(len(self.peer.flash_commands), 1)
+        self.cloud.upload.assert_called_once()
+
+    async def test_directory_change_is_not_reported_as_success(self):
+        await self.job("list")
+        self.peer.fault = "changed_directory"
+        receipt = (await self.job("send"))["receipt"]
+        self.assertIn("回读目录不符", receipt["ring_cleanup_error"])
+        self.assertNotIn("ring_cleared", receipt)
+        self.assertEqual(len(self.peer.flash_commands), 1)
+
+    async def test_interrupted_cleanup_revalidates_cloud_before_delete(self):
+        self.enable_queue()
+        await self.job("list")
+        entered = asyncio.Event()
+        async def paused(*args):
+            entered.set()
+            await asyncio.Event().wait()
+        with patch.object(ring_cleanup, "finish", paused):
+            await self.manager.start_transfer(ble.NAME,"send",ble.SESSION,"射箭","2026-12-16")
+            await asyncio.wait_for(entered.wait(), 4)
+        self.assertFalse(self.peer.flash_commands)
+        self.cloud.verify.side_effect = RuntimeError("云盘文件校验不符")
+        await self.restart()
+        await asyncio.gather(*self.manager.tasks)
+        result = self.manager.jobs[ble.NAME]
+        self.assertIn("校验不符", result["receipt"]["ring_cleanup_error"])
+        self.cloud.verify.assert_called_once()
+        self.cloud.upload.assert_called_once()
+        self.assertFalse(self.peer.flash_commands)
+        self.assertEqual(self.peer.deleted, [ble.SESSION])
+
+    async def test_restart_after_delete_rechecks_only(self):
+        self.enable_queue()
+        await self.job("list")
+        entered = asyncio.Event()
+        original = ring_cleanup.catalog
+        async def paused(peer):
+            if self.peer.removed:
+                entered.set()
+                await asyncio.Event().wait()
+            return await original(peer)
+        with patch.object(ring_cleanup, "catalog", paused):
+            await self.manager.start_transfer(ble.NAME,"send",ble.SESSION,"射箭","2026-12-16")
+            await asyncio.wait_for(entered.wait(), 4)
+        await self.restart()
+        await asyncio.gather(*self.manager.tasks)
+        self.assertTrue(self.manager.jobs[ble.NAME]["receipt"]["ring_cleared"])
+        self.cloud.verify.assert_called_once()
+        self.cloud.upload.assert_called_once()
+        self.assertEqual(len(self.peer.flash_commands), 1)
+
+    async def test_flash_retry_rechecks_cloud_without_uploading_or_repeating_sd(self):
+        self.enable_queue()
+        await self.job("list")
+        with patch.object(ring_cleanup, "finish", side_effect=TimeoutError()):
+            await self.manager.start_transfer(ble.NAME,"send",ble.SESSION,"射箭","2026-12-16")
+            await self.wait_retry()
+            self.assertFalse(self.peer.flash_commands)
+            self.assertIn("已上传", self.manager.jobs[ble.NAME]["text"])
+        self.manager.transfers.wake[ble.NAME].set()
+        await asyncio.wait_for(asyncio.gather(*self.manager.tasks), 4)
+        self.cloud.upload.assert_called_once()
+        self.cloud.verify.assert_called_once()
+        self.assertEqual(self.peer.deleted, [ble.SESSION])
+        self.assertEqual(len(self.peer.flash_commands), 1)
+        self.assertTrue(self.manager.jobs[ble.NAME]["receipt"]["ring_cleared"])
+
+    async def test_address_swap_after_upload_blocks_delete(self):
+        await self.job("list")
+        def switched(*args):
+            self.peer.address = "AA:BB:CC:DD:EE:00"
+            return self.cloud_path(*args)
+        self.cloud.upload.side_effect = switched
+        job = await self.job("send")
+        self.assertIn("不符",job["receipt"]["ring_cleanup_error"])
+        self.assertFalse(self.peer.flash_commands)
+
+    async def test_stop_before_signing_never_deletes_flash(self):
+        await self.job("list")
+        original = ring_cleanup.catalog
+        async def stopped(peer):
+            result = await original(peer)
+            self.manager.jobs[ble.NAME]["stopping"] = True
+            return result
+        with patch.object(ring_cleanup, "catalog", stopped):
+            result = await self.job("send")
+        self.assertFalse(self.peer.flash_commands)
+        self.assertIn("ring_cleanup_error",result["receipt"])
 
     async def test_expired_preview_and_automatic_partial_rejection(self):
         view = await card.manage_card(self.manager,ble.NAME,{"action":"preview"})
@@ -481,7 +652,7 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.jobs[ble.NAME]["retry"], sid)
         self.assertFalse(self.peer.deleted)
         self.peer.opens.clear()
-        self.cloud.upload.side_effect = None
+        self.cloud.upload.side_effect = self.cloud_path
         await self.manager.start_transfer(ble.NAME,"retry",sid)
         await asyncio.gather(*self.manager.tasks)
         with ZipFile(self.cloud.upload.call_args.args[0]) as z:

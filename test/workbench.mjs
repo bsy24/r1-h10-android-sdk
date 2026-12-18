@@ -83,7 +83,7 @@ try {
         assert.equal(body.sport,'射箭');
         assert.equal(body.day,'2026-12-16');
         assert.equal(body.started,undefined);
-        info.receipt = {sport:body.sport,day:body.day,cleared:true,remote:'motion_collection/射箭/2026-12-16/test.zip'};
+        info.receipt = {sport:body.sport,day:body.day,cleared:true,ring_cleared:true,remote:'motion_collection/射箭/2026-12-16/test.zip'};
         jobs[name] = {id:'b',busy:false,remote:info.receipt.remote,sessions:['S12345678'],details:{S12345678:info}};
       }
       return reply({job:jobs[name]});
@@ -173,7 +173,7 @@ try {
   await page.click('#send');
   await page.getByText('motion_collection/射箭/2026-12-16/').waitFor();
   assert.match(await page.locator('#session option').innerText(),/2026-12-16 · 射箭/);
-  assert.match(await page.innerText('#feedback'),/已上传并清理 SD 卡/);
+  assert.match(await page.innerText('#feedback'),/已上传并清理 SD 卡 和 戒指 Flash/);
   await page.click('#card');
   await page.locator('#card-items').getByText('仅一次校准').waitFor();
   assert.deepEqual(await page.locator('#card-items strong').allTextContents(),
@@ -259,12 +259,13 @@ try {
       day:'2026-12-15',session:[n===0?'S00112233':'S44556677.partial']});
     const job = jobs['Capsule-'+board];
     job.busy = false;
-    if (n===0) job.details[job.session].receipt = {sport:'射箭',day:sent.day,remote:'motion_collection/射箭/2026-12-15/test.zip'};
+    if (n===0) job.details[job.session].receipt = {sport:'射箭',day:sent.day,cleared:true,ring_cleanup_error:'旧固件',remote:'motion_collection/射箭/2026-12-15/test.zip'};
     else job.error = '戒指读取超时';
   }
   await page.getByText('批量传输 · 查看结果').waitFor();
   await page.click('#batch');
-  assert.equal(await page.textContent('#batch-count'),'完成 1 台 · 异常 1 台');
+  assert.equal(await page.textContent('#batch-count'),'完成 1 台 · 异常 1 台 · 清理待确认 1 台');
+  await page.locator('#batch-items').getByText(/戒指 Flash · 旧固件/).waitFor();
   await page.locator('#batch-items').getByText('戒指读取超时').waitFor();
   await page.click('#batch-next');
   batching = false;

@@ -44,11 +44,13 @@ class Download:
     async def authorize(self, name, key, fast=True):
         check(re.fullmatch(r"Capsule-[A-F0-9]{12}", name), "Invalid board name")
         status = await self.board.call("status.get")
-        check(status["name"] == name and status["state"] == "idle" and status["sd"] == "ready"
-              and not status["config_locked"], "Wrong board, busy or SD unavailable")
+        check(status["name"] == name, "Wrong board, busy or SD unavailable")
+        if status["state"] != "idle" or status["sd"] != "ready" or status["config_locked"]:
+            raise ConnectionError("M5 忙碌或 SD 卡暂未就绪")
         if status.get("firmware") in ("0.4.1-ota", "0.4.2-ota"):
             raise ValueError("Install 0.4.3-ota or newer before using BLE download")
-        await self.board.client.start_notify(STREAM, self.receive)
+        async with asyncio.timeout(12):
+            await self.board.client.start_notify(STREAM, self.receive)
         hello = await self.board.call("files.hello")
         nonce = bytes.fromhex(hello["nonce"])
         self.can_delete = hello.get("delete_v1") is True
@@ -235,10 +237,12 @@ class Board:
         check(len(line) <= 385, "Request too large")
         step = min(180, self.client.mtu_size - 3)
         for i in range(0, len(line), step):
-            await self.client.write_gatt_char(COMMAND, line[i:i+step], response=True)
+            async with asyncio.timeout(15):
+                await self.client.write_gatt_char(COMMAND, line[i:i+step], response=True)
         end = time.monotonic() + 15
         while time.monotonic() < end:
-            raw = await self.client.read_gatt_char(RESPONSE, use_cached=False)
+            async with asyncio.timeout(15):
+                raw = await self.client.read_gatt_char(RESPONSE, use_cached=False)
             try:
                 reply = json.loads(raw)
             except (ValueError, UnicodeError):

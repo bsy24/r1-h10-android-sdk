@@ -23,6 +23,10 @@ def pinned_id():
     return os.environ.get("M5_LIBRARY_ID", "").strip()
 
 
+class CloudUnavailable(RuntimeError):
+    """Network, login or service failure. Retrying never replaces a remote file."""
+
+
 def login():
     token = os.getenv("RINGFITNESS_SEAFILE_TOKEN", "").strip()
     if token:
@@ -39,7 +43,7 @@ def login():
             return rows[0][0].strip()
     except (OSError, sqlite3.Error):
         pass
-    raise RuntimeError("请登录清华云盘客户端")
+    raise CloudUnavailable("请登录清华云盘客户端")
 
 
 def digest(file):
@@ -55,7 +59,7 @@ class Cloud:
         matches = [r for r in self.api("") if r.get("type") in ("repo", "srepo", "grepo")
                    and r["name"] == LIBRARY and (not target or r["id"] == target)]
         if len(matches) != 1 or matches[0].get("permission") != "rw":
-            raise RuntimeError("请检查 motion_collection 资料库及写入权限")
+            raise CloudUnavailable("请检查 motion_collection 资料库及写入权限")
         self.library = matches[0]["id"]
         if not re.fullmatch(r"[0-9a-fA-F-]{36}", self.library):
             raise ValueError("资料库 ID 无效")
@@ -70,10 +74,11 @@ class Cloud:
                                    headers=self.headers, **kwargs)
             if not 200 <= res.status_code < 300:
                 res.close()
-                raise RuntimeError(f"清华云盘请求失败（{res.status_code}）")
+                problem = CloudUnavailable if res.status_code in (401, 403, 408, 429) or res.status_code >= 500 else RuntimeError
+                raise problem(f"清华云盘请求失败（{res.status_code}）")
             return res
         except requests.RequestException:
-            raise RuntimeError("无法连接清华云盘") from None
+            raise CloudUnavailable("无法连接清华云盘") from None
 
     def api(self, path, **params):
         with self.request(self.root + path, params=params) as res:

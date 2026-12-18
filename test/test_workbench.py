@@ -125,6 +125,9 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
         self.manager.device_cache = {}
         self.manager.sem = asyncio.Semaphore(2)
         self.manager.batch_slots = asyncio.Semaphore(2)
+        self.manager.ring_slot = asyncio.Semaphore(1)
+        # Exercise individual attempts here. Durable retry tests use a temporary journal.
+        self.manager.transfers = server.TransferQueue(self.manager, None)
         self.manager.locks = {}
         self.manager.find = AsyncMock(return_value=self.peer)
         self.manager.seq = 300
@@ -147,6 +150,198 @@ class Workbench(unittest.IsolatedAsyncioTestCase):
                                           "2026-12-16" if action == "send" else None)
         await asyncio.gather(*self.manager.tasks)
         return self.manager.jobs[ble.NAME]
+
+    def enable_queue(self):
+        self.journal = self.root / "pending.json"
+        self.manager.transfers = server.TransferQueue(self.manager, self.journal)
+
+    async def wait_retry(self):
+        async with asyncio.timeout(4):
+            while not self.manager.jobs[ble.NAME].get("retry_at"):
+                await asyncio.sleep(.01)
+
+    async def restart(self):
+        for task in list(self.manager.tasks):
+            task.cancel()
+        await asyncio.gather(*self.manager.tasks, return_exceptions=True)
+        self.assertIn(ble.NAME, json.loads(self.journal.read_text(encoding="utf8")))
+        self.manager.jobs = {}
+        self.enable_queue()
+        await self.manager.transfers.restore()
+
+    async def test_m5_disconnect_restarts_at_authenticated_block(self):
+        self.enable_queue()
+        self.peer.data["frames.bin"] *= 3000
+        await self.job("list")
+        self.peer.fault = "disconnect"
+        await self.manager.start_transfer(ble.NAME, "send", ble.SESSION, "射箭", "2026-12-16")
+        await self.wait_retry()
+        self.cloud.upload.assert_not_called()
+        self.assertEqual(self.peer.calls[-1][0], 262144)
+        self.peer.fault = ""
+        await self.restart()
+        await asyncio.wait_for(asyncio.gather(*self.manager.tasks), 5)
+        self.assertEqual(self.peer.calls[2][0], 262144)
+        self.assertEqual((self.root/ble.NAME/ble.SESSION/"frames.bin").read_bytes(), self.peer.data["frames.bin"])
+        self.cloud.upload.assert_called_once()
+
+    async def test_restart_after_ring_disconnect_uses_verified_m5_and_exact_offset(self):
+        self.enable_queue()
+        await self.job("list")
+        self.peer.interrupt = True
+        await self.manager.start_transfer(ble.NAME, "send", ble.SESSION, "射箭", "2026-12-16")
+        await self.wait_retry()
+        self.assertTrue(self.manager.jobs[ble.NAME]["busy"])
+        self.assertEqual(self.peer.offsets, [0, 180])
+        self.manager.find.reset_mock()
+        await self.restart()
+        await asyncio.wait_for(asyncio.gather(*self.manager.tasks), 4)
+        self.assertEqual(self.peer.offsets[2], 180)
+        self.assertEqual(self.manager.find.await_args_list[0].args, ("RR_0417",))
+        self.cloud.upload.assert_called_once()
+        self.assertEqual(self.peer.deleted, [ble.SESSION])
+        self.assertEqual(json.loads(self.journal.read_text()), {})
+
+    async def test_cloud_outage_restores_only_zip_and_never_reuploads_receipt(self):
+        self.enable_queue()
+        await self.job("list")
+        self.cloud.upload.side_effect = motion_cloud.CloudUnavailable("断网")
+        await self.manager.start_transfer(ble.NAME, "send", ble.SESSION, "射箭", "2026-12-16")
+        await self.wait_retry()
+        self.assertFalse(self.peer.deleted)
+        snapshot = self.journal.read_bytes()
+        self.cloud.upload.side_effect = None
+        self.manager.find.reset_mock()
+        with patch.object(motion, "archive", side_effect=AssertionError("repack")):
+            await self.restart()
+            await asyncio.wait_for(asyncio.gather(*self.manager.tasks), 4)
+        self.manager.find.assert_awaited_once_with(ble.NAME)  # verified cleanup only
+        self.assertEqual(self.peer.deleted, [ble.SESSION])
+        self.journal.write_bytes(snapshot)
+        await self.restart()
+        await asyncio.gather(*self.manager.tasks)
+        self.assertEqual(self.cloud.upload.call_count, 2)
+        self.assertEqual(self.peer.deleted, [ble.SESSION])
+        self.assertTrue(self.manager.jobs[ble.NAME]["receipt"])
+
+    async def test_modified_archive_blocks_auto_retry(self):
+        self.enable_queue()
+        await self.job("list")
+        self.cloud.upload.side_effect = motion_cloud.CloudUnavailable("断网")
+        await self.manager.start_transfer(ble.NAME, "send", ble.SESSION, "射箭", "2026-12-16")
+        await self.wait_retry()
+        with ZipFile(self.cloud.upload.call_args.args[0], "a") as z:
+            z.writestr("extra", "modified")
+        await self.restart()
+        await asyncio.gather(*self.manager.tasks)
+        self.assertIn("校验不符", self.manager.jobs[ble.NAME]["error"])
+        self.cloud.upload.assert_called_once()
+        self.assertFalse(self.peer.deleted)
+
+    async def test_transient_failures_requeue_without_occupying_slots_or_losing_sessions(self):
+        self.enable_queue()
+        ids = ["S00000001", "S00000002", "S00000003"]
+        self.manager.jobs[ble.NAME] = dict(id="preview", action="list", sessions=ids,
+            details={s:dict(sha="a"*64, ring="0417") for s in ids})
+        calls = []
+        async def fake(manager, name, sid, progress, label):
+            calls.append(sid)
+            if len(calls)==1:
+                raise TimeoutError()
+            if len(calls)==3:
+                raise LookupError("未发现 RR_0417")
+            return {"receipt": label}
+        with patch.object(motion, "transfer", side_effect=fake):
+            await self.manager.start_transfer(ble.NAME,"batch",ids[:2],"射箭","2026-12-16","preview")
+            await self.wait_retry()
+            self.assertEqual(calls,ids[:2])
+            self.assertFalse(self.manager.batch_slots.locked())
+            self.manager.transfers.wake[ble.NAME].set()
+            await asyncio.wait_for(asyncio.gather(*self.manager.tasks), 2)
+        self.assertEqual(calls, [ids[0],ids[1],ids[0],ids[0]])
+        self.assertEqual(self.manager.jobs[ble.NAME]["failures"], {})
+        self.assertNotIn("error", self.manager.jobs[ble.NAME])
+
+    async def test_atomic_selection_and_stop_are_durable(self):
+        self.enable_queue()
+        names = [ble.NAME, "Capsule-AABBCCDDEEFF"]
+        rows = []
+        for name in names:
+            self.manager.jobs[name] = dict(id=name, action="list", sessions=[ble.SESSION],
+                                           details={ble.SESSION:dict(sha="b"*64)})
+            rows.append(dict(board=name[8:],session=[ble.SESSION],listing_id=name))
+        with patch.object(server, "load_roster",return_value={"numbers":{n[8:]:i for i,n in enumerate(names)}}):
+            with self.assertRaises(ValueError):
+                await self.manager.start_batch([rows[0],dict(rows[1],listing_id="stale")],"射箭","2026-12-16")
+            self.assertFalse(self.manager.tasks)
+            with patch.object(motion, "transfer", side_effect=TimeoutError()):
+                jobs=await self.manager.start_batch(rows,"射箭","2026-12-16",True)
+                self.assertEqual(set(json.loads(self.journal.read_bytes())),set(names))
+                self.assertEqual(len({job["group"] for job in jobs.values()}),1)
+                await self.wait_retry()
+                with self.assertRaises(ValueError):
+                    await self.manager.start_transfer(ble.NAME,"stop",None,job_id="stale")
+                for name in names:
+                    await self.manager.start_transfer(name,"stop",None,job_id=jobs[name]["id"])
+                await asyncio.wait_for(asyncio.gather(*self.manager.tasks), 2)
+        self.assertEqual(json.loads(self.journal.read_bytes()),{})
+        self.assertIn("停止",self.manager.jobs[ble.NAME]["error"])
+
+    async def test_invalid_session_never_loops_or_deletes(self):
+        self.enable_queue()
+        self.peer.burst=True
+        self.peer.fault="wrong_session"
+        await self.job("list")
+        result=await asyncio.wait_for(self.job("send"), 3)
+        self.assertIn("记录已变化",result["error"])
+        self.assertFalse(self.peer.deleted)
+        self.cloud.upload.assert_not_called()
+
+    async def test_windows_repair_requires_exact_peer_conflict_and_permission_once(self):
+        from ring_recovery import recover_pairing
+        ring, addr = self.peer.name, self.peer.address
+        self.manager.nearby = {ring:self.peer}
+        self.manager.ring_addresses = {addr:ring}
+        self.manager.device_cache[addr] = self.peer
+        job = dict(repair=False, unpaired=[])
+        device = MagicMock()
+        device.bluetooth_address = int(addr.replace(":", ""),16)
+        device.name = "RR_0000"
+        service = MagicMock()
+        service.uuid = motion.ring_recovery.NUS
+        service.open_async = AsyncMock()
+        service.open_async.return_value.name = "SHARING_VIOLATION"
+        device.get_gatt_services_async = AsyncMock()
+        device.get_gatt_services_async.return_value.services = [service]
+        pairing = device.device_information.pairing
+        pairing.is_paired = True
+        pairing.unpair_async = AsyncMock()
+        pairing.unpair_async.return_value.status.name = "UNPAIRED"
+        async def recover():
+            return await recover_pairing(self.manager,job,ring,addr,device,MagicMock(),1,3)
+        self.assertIsNone(await recover())
+        device.name = ring
+        with self.assertRaisesRegex(ConnectionError,"共享冲突"):
+            await recover()
+        job["repair"] = True
+        service.open_async.return_value.name = "ACCESS_DENIED"
+        await recover()
+        service.open_async.return_value.name = "SHARING_VIOLATION"
+        self.manager.ring_addresses["11:22:33:44:55:66"] = ring
+        self.assertIsNone(await recover())
+        del self.manager.ring_addresses["11:22:33:44:55:66"]
+        job["stopping"] = True
+        self.assertIsNone(await recover())
+        job["stopping"] = False
+        pairing.unpair_async.assert_not_awaited()
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await recover()
+            await recover()
+        self.assertEqual(job["unpaired"], [ring])
+        pairing.unpair_async.assert_awaited_once()
+        self.assertFalse(self.manager.device_cache)
+        self.assertFalse(self.manager.nearby)
+        self.assertEqual(service.close.call_count,5)
 
     async def test_ring_burst_gap_stale_packets_resume_and_small_mtu(self):
         self.peer.ring = bytes(range(256)) * 133

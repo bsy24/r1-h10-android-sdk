@@ -32,6 +32,8 @@ if sys.platform == "win32" and Path(sys.prefix) == ROOT.parent / ".tools/pio":
     site.addsitedir(str(Path(sys.base_prefix) / "Lib" / "site-packages"))
 from workbench_settings import load_settings as local_settings, save_settings
 from team_sync import Team
+from transfer_queue import TransferQueue
+from motion_cloud import pinned_id
 from urllib.request import urlopen
 
 TEAM = None
@@ -151,7 +153,8 @@ def load_roster():
 
 
 class BleManager:
-    def __init__(self, concurrency: int = POOL_CONCURRENCY):
+    def __init__(self, concurrency: int = POOL_CONCURRENCY, journal=ROOT / "local_transfers.json"):
+        self.transfers = TransferQueue(self, journal)
         self.concurrency = max(1, min(concurrency, 6))
         self.loop = asyncio.new_event_loop()
         self.sem: asyncio.Semaphore | None = None
@@ -175,6 +178,7 @@ class BleManager:
         asyncio.set_event_loop(self.loop)
         self.sem = asyncio.Semaphore(self.concurrency)
         self.batch_slots = asyncio.Semaphore(min(2, self.concurrency))
+        self.ring_slot = asyncio.Semaphore(1)
         self.scan_lock = asyncio.Lock()
         self._ready.set()
         self.loop.run_forever()
@@ -219,7 +223,15 @@ class BleManager:
                 return addr
         return None
 
-    async def ring_download_device(self, name):
+    async def ring_download_device(self, name, fresh=False):
+        if fresh:
+            async with self.scan_lock:
+                device = await BleakScanner.find_device_by_filter(
+                    lambda d, a: (a.local_name or self.ring_addresses.get(d.address.upper()) or d.name) == name,
+                    timeout=36)
+            if not device:
+                raise LookupError("未发现 " + name)
+            return device
         target = await self.find(name)
         if not isinstance(target, str):
             return target
@@ -319,8 +331,31 @@ class BleManager:
     async def snapshot(self):
         return deepcopy(self.jobs)
 
-    async def start_transfer(self, name, action, session, sport=None, day=None, listing_id=None):
-        from motion_transfer import SESSION, transfer, upload, CACHE, label_for, previous_uploads
+    async def start_transfer(self, name, action, session, sport=None, day=None, listing_id=None,
+                             repair=False, job_id=None):
+        if action == "stop":
+            return self.transfers.stop(name, job_id)
+        job = self.prepare_transfer(name, action, session, sport, day, listing_id, repair)
+        return self.transfers.submit({name: job})[name]
+
+    async def start_batch(self, selections, sport, day, repair=False):
+        if not isinstance(selections, list) or not selections:
+            raise ValueError("请选择采集记录")
+        jobs = {}
+        roster = load_roster()["numbers"]
+        group = secrets.token_hex(8)
+        for row in selections:
+            board = row.get("board")
+            if not isinstance(board, str) or board not in roster or "Capsule-" + board in jobs:
+                raise ValueError("设备不在清单中或已重复选择")
+            name = "Capsule-" + board
+            jobs[name] = self.prepare_transfer(name, "batch", row.get("session"), sport, day,
+                                               row.get("listing_id"), repair)
+            jobs[name]["group"] = group
+        return self.transfers.submit(jobs)
+
+    def prepare_transfer(self, name, action, session, sport, day, listing_id, repair):
+        from motion_transfer import SESSION, label_for
         previous = self.jobs.get(name, {})
         labels = {}
         if previous.get("busy") or self.lock(name).locked():
@@ -357,61 +392,17 @@ class BleManager:
         else:
             raise ValueError("操作无效")
         session = queue[0]
-        job = self.jobs[name] = {"id": secrets.token_hex(8), "busy": True, "text": "连接中", "action": action,
-                                 "label": labels.get(session), "session": session,
-                                 "details": previous.get("details", {}).copy() if session else {},
-                                 "sessions": previous.get("sessions", []) if session else []}
+        job = {"id": secrets.token_hex(8), "busy": True, "text": "连接中", "action": action,
+               "label": labels.get(session), "session": session,
+               "details": deepcopy(previous.get("details", {})) if session else {},
+               "sessions": previous.get("sessions", []) if session else []}
+        if session:
+            archives = previous.get("archives", {}) if action == "retry" else {}
+            job.update(labels=labels, attempts={}, failures={}, archives=archives, library=pinned_id(),
+                       repair=repair is True, unpaired=[], text="排队中")
         if action == "batch":
-            job.update(batch=queue, failures={}, text="排队中")
-
-        def progress(text):
-            job["text"] = text
-
-        async def process(sid):
-            label = labels.get(sid)
-            job.update(session=sid, label=label, text="连接中")
-            try:
-                if action == "retry":
-                    result = await upload(self, CACHE / name / sid, label, progress)
-                else:
-                    result = await transfer(self, name, sid, progress, label)
-                job.update(result)
-                if sid:
-                    job["details"][sid] = dict(job["details"][sid], receipt=result["receipt"])
-                if sid and result["receipt"].get("cleared"):
-                    progress("已上传并清理")
-                elif sid and result["receipt"].get("cleanup_error"):
-                    progress("已上传，清理待确认")
-                else:
-                    progress("已上传" if sid else "已读取")
-            except Exception as exc:
-                error = (str(exc) or "操作超时")[:160]
-                if sid and len(queue) == 1 and job["text"] in ("上传云盘", "校验云端文件"):
-                    job["retry"] = sid
-                if action == "batch":
-                    job["failures"][sid] = error
-                job["error"] = error
-                if action == "list":
-                    details = await asyncio.to_thread(previous_uploads, name)
-                    if details:
-                        job.update(offline=True, details=details, sessions=list(details))
-
-        async def run():
-            try:
-                async with self.lock(name):
-                    if action == "batch":
-                        async with self.batch_slots:
-                            for sid in queue:
-                                await process(sid)
-                    else:
-                        await process(session)
-            finally:
-                job["busy"] = False
-
-        task = asyncio.create_task(run())
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
-        return deepcopy(job)
+            job["batch"] = queue
+        return job
 
     async def _rpc_one(self, client: BleakClient, req_id: int, op: str, params=None):
         msg = {"v": 1, "id": req_id, "op": op}
@@ -681,6 +672,7 @@ class Handler(BaseHTTPRequestHandler):
                 "local_ble": True,
                 "workbench": 1,
                 "ring_read_window": 32,
+                "auto_resume": True,
                 "concurrency": BLE.concurrency if BLE else POOL_CONCURRENCY,
             })
             return
@@ -724,6 +716,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "仅接受本地请求"}, 403)
                 return
             body = self._read_json()
+            if path == "/api/transfer-batch":
+                jobs = BLE.submit(BLE.start_batch(body.get("selections"), body.get("sport"),
+                                                  body.get("day"), body.get("repair")))
+                self._send_json({"ok": True, "jobs": jobs})
+                return
             if path == "/api/discover":
                 names = BLE.submit(BLE.discover(), timeout=20)
                 self._send_json({"ok": True, "names": names})
@@ -740,7 +737,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/transfer":
                     result = {"job": BLE.submit(BLE.start_transfer(name, action, body.get("session"),
                                                                    body.get("sport"), body.get("day"),
-                                                                   body.get("listing_id")))}
+                                                                   body.get("listing_id"), body.get("repair"),
+                                                                   body.get("job_id")))}
                 elif action in ("check", "save", "identify"):
                     result = BLE.submit(BLE.device(name, action, body.get("config")), timeout=35)
                     remember(name, result["config"])
@@ -811,6 +809,9 @@ def main():
 
     if args.host not in ("127.0.0.1", "localhost"):
         parser.error("工作台仅支持本机访问")
+    # Windows SO_REUSEADDR may start a second server on the same port.
+    if sys.platform == "win32":
+        ThreadingHTTPServer.allow_reuse_address = False
     server = None
     bound_port = args.port
     for candidate in range(args.port, args.port + 20):
@@ -835,10 +836,22 @@ def main():
             server.server_close()
             # Let the Windows launcher reload itself, dependencies and all Python modules.
             sys.exit(10)
+    journal = ROOT / ("local_offline_transfers.json" if args.local_only else "local_transfers.json")
+    if sys.platform == "win32":
+        # A second port must not restore the same journal and append to the same .part.
+        import msvcrt
+        queue_lock = journal.with_suffix(".json.lock").open("a+b")
+        try:
+            msvcrt.locking(queue_lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            queue_lock.close()
+            server.server_close()
+            raise RuntimeError("本机已有工作台正在管理此传输队列") from None
     if not args.local_only:
         TEAM = Team()
         TEAM.start()
-    BLE = BleManager(concurrency=args.concurrency)
+    BLE = BleManager(concurrency=args.concurrency, journal=journal)
+    BLE.submit(BLE.transfers.restore())
     url = f"http://{args.host}:{bound_port}/"
     print(f"M5 工作台已启动: {url} ({BLE.concurrency} 路 BLE 并发池)", flush=True)
     if args.open:
@@ -849,6 +862,8 @@ def main():
         print("\n正在关闭服务...", flush=True)
     finally:
         server.server_close()
+        if sys.platform == "win32":
+            queue_lock.close()
 
 
 if __name__ == "__main__":

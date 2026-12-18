@@ -1,7 +1,7 @@
 import { configurationLocked, parseRingBattery, runBoundedPool, validateConfig } from './protocol.js';
 import { pickNearbySensorId, readRingBatteryLocal } from './transport.js';
 import { setupSettings, setupRingQuery, setupCard } from './preferences.js';
-import { setupBatch } from './batch.js';
+import { setupBatch, progressText } from './batch.js';
 
 const $ = selector => document.querySelector(selector);
 const dialog = $('#device-dialog');
@@ -252,7 +252,10 @@ function changeRecord() {
   $('#send').disabled = !!job.busy || !sport.value || !$('#session').value;
   $('#send').textContent = job.retry ? '重试上传' : '上传至清华云盘';
   $('#card').disabled = !!job.busy || !!job.retry;
-  if (job.busy) feedback(job.text);
+  $('#repair').parentElement.hidden = !!receipt || !!job.busy || !!job.retry || !$('#session').value;
+  $('#stop-transfer').hidden = !job.busy || !job.labels;
+  $('#stop-transfer').disabled = !!job.stopping;
+  if (job.busy) feedback(progressText(job));
   else if (receipt) {
     if (job.offline) feedback('未连上 M5，仅显示本机上传记录');
     else if (receipt.cleanup_error) feedback('已上传，SD 卡清理待确认 · ' + receipt.cleanup_error, true);
@@ -290,7 +293,7 @@ async function syncJobs() {
       const { jobs } = await api('jobs');
       for (const row of rows) {
         const job = jobs['Capsule-' + row.board];
-        if (!job || row.starting || (row.job && row.job.id !== job.id && row.job.busy)) continue;
+        if (!job || row.starting) continue;
         if (row.job && !row.job.busy && row.job.id === job.id) continue;
         row.job = job;
         render(row);
@@ -327,7 +330,8 @@ async function start(row, action) {
   render(row);
   showFiles(row);
   try {
-    row.job = (await api('transfer', { board: row.board, action, session, sport, day })).job;
+    row.job = (await api('transfer', { board: row.board, action, session, sport, day,
+      repair: action === 'send' && $('#repair').checked })).job;
   } catch (err) {
     row.job = { ...previous, session, busy: false, error: err.message };
   } finally {
@@ -360,6 +364,14 @@ dialog.onclose = () => { selected = null; };
 $('#check-all').onclick = () => checkAll();
 $('#list').onclick = () => start(selected, 'list');
 $('#send').onclick = () => start(selected, selected.job.retry ? 'retry' : 'send');
+$('#stop-transfer').onclick = async () => {
+  const row = selected;
+  if (!confirm('停止这台 M5 所选记录的自动传输？已下载部分会保留，正在上传的文件会完成校验。')) return;
+  try {
+    await api('transfer', { board:row.board, action:'stop', job_id:row.job.id });
+    syncJobs();
+  } catch (err) { feedback(err.message, true); }
+};
 $('#reload').onclick = () => operate(selected, 'check');
 $('#identify').onclick = () => operate(selected, 'identify');
 $('#editor').oninput = updatePairFields;

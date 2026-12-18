@@ -13,7 +13,8 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 from bleak import BleakClient
 from bleak.exc import BleakError
 
-from motion_cloud import Cloud
+from motion_cloud import Cloud, pinned_id
+import ring_recovery
 from workbench_settings import sport_name
 
 BASE = Path(__file__).resolve().parents[1]
@@ -35,7 +36,8 @@ class Ring:
     async def _send(self, op, payload):
         self.sequence += 1
         header = struct.pack("<BBBBI", 0x3a, op, 2, 0, self.sequence)
-        await self.client.write_gatt_char(RX, header + payload, response=False)
+        async with asyncio.timeout(10):
+            await self.client.write_gatt_char(RX, header + payload, response=False)
         return bytes([0x3a, op | 128]) + header[2:]
 
     async def _receive(self, expected):
@@ -79,12 +81,19 @@ class Ring:
         return offset, reply[23:]
 
     async def blocks(self, sid, pos, size):
+        while pos < size:
+            async for block in self._blocks(sid, pos, size):
+                pos += len(block)
+                yield block
+
+    async def _blocks(self, sid, pos, size):
         # ATT overhead (3) + capture response header (23). One transaction
         # per burst, with a fresh ID on retry so late notifications are harmless.
         width = min(221, self.client.mtu_size - 26)
         if width < 1:
             raise ValueError("戒指蓝牙 MTU 过小，请重新连接")
         window, pending = 32, None
+        legacy = False
         while pos < size and window:
             expected = pending or await self._window(sid, pos, size, width, window)
             pending = None
@@ -105,13 +114,15 @@ class Ring:
                         pending = await self._window(sid, end, size, width, window)
                 window = min(32, window * 2)
             except NotImplementedError:
+                legacy = True
                 break
             except TimeoutError:
                 # Discard the speculative transaction. Late replies have old IDs.
                 pending = None
                 window //= 4
 
-        # Older firmware or repeated burst failures. Keep the validated prefix.
+        # A transient gap must not leave a long session permanently in single-packet mode.
+        return_to_burst = time.monotonic() + 15
         while pos < size:
             want = min(180, width, size-pos)
             reply = await self.call(5, struct.pack("<IIIH", sid, pos, size, want))
@@ -120,12 +131,15 @@ class Ring:
                 raise ValueError("戒指数据偏移异常")
             pos += len(block)
             yield block
+            if not legacy and time.monotonic() >= return_to_burst:
+                break
 
     async def save(self, folder, meta, progress):
         sid = int(meta["ring_flash_id"])
-        await self.client.start_notify(TX, lambda _, data: self.queue.put_nowait(bytes(data)))
+        async with asyncio.timeout(10):
+            await self.client.start_notify(TX, lambda _, data: self.queue.put_nowait(bytes(data)))
         if (await self.call(12))[10]:
-            raise RuntimeError("戒指正在采集")
+            raise ConnectionError("戒指正在采集，等待结束")
         for index in range(256):
             item = await self.call(4, bytes([index]))
             identity, status, mode, size = struct.unpack_from("<IBBI", item, 10)
@@ -136,6 +150,8 @@ class Ring:
         if mode != 8 or status != 1 or not 0 < size <= 64 * 1024 * 1024:
             raise ValueError("戒指记录未完成或格式不符")
         part = folder / f"ring-{sid}-{size}.part"
+        if part.is_symlink() or (part.exists() and part.stat().st_size > size):
+            raise ValueError("戒指断点异常")
         pos = part.stat().st_size if part.exists() else 0
         start, started = pos, time.monotonic()
         with part.open("ab") as output:
@@ -339,7 +355,7 @@ async def file_link(manager, name, progress):
         job = MotionDownload(Board(client))
         job.progress = progress
         if not client.services.get_characteristic(STREAM):
-            raise RuntimeError("蓝牙传输需要 M5 固件 0.4.3 或更高版本")
+            raise ConnectionError("未找到 M5 传输服务，请检查是否使用 0.4.3 或更高版本")
         key = ota_sign.load(BASE / ".tools/capsule-ota.dpapi", CAPSULE / "include/ota_public_key.h")
         try:
             await job.authorize(name, key)
@@ -350,15 +366,63 @@ async def file_link(manager, name, progress):
                     await asyncio.wait_for(job.board.call("files.close"), 3)
 
 
+async def download_ring(manager, job, ring, folder, meta, progress):
+    async with manager.lock(ring), manager.ring_slot:
+        attempts = job["attempts"].get(folder.name, 0)
+        address = ring_recovery.known_address(manager, ring)
+        for attempt in range(3):
+            progress("连接 " + ring)
+            opts = {"address_type": "random", "use_cached_services": attempt == 0}
+            device = None
+            try:
+                mac = None
+                if address and attempt != 2:
+                    mac = await ring_recovery.resolve(manager, job, ring, address, progress,
+                                                      check_conflict=bool(attempt or attempts))
+                if mac is not None:
+                    client = ring_recovery.direct_client(BleakClient, address, mac, opts)
+                else:
+                    device = await manager.ring_download_device(ring, fresh=attempt == 2)
+                    client = BleakClient(device, timeout=32, winrt=opts)
+                async with manager.sem, client as candidate:
+                    if candidate.name != ring:
+                        raise ValueError("戒指编号不符")
+                    if not all(candidate.services.get_characteristic(uuid) for uuid in (RX, TX)):
+                        raise BleakError("未找到戒指数据服务 " + ring)
+                    await Ring(candidate).save(folder, meta, progress)
+                return
+            except (TimeoutError, BleakError, OSError, LookupError, ValueError) as exc:
+                getattr(manager, "nearby", {}).pop(ring, None)
+                manager.device_cache.pop(device.address.upper() if device else address, None)
+                if attempt == 2 or isinstance(exc, (ConnectionError, ValueError, InterruptedError)):
+                    raise
+                await asyncio.sleep(0.6)
+
+
 async def transfer(manager, name, session, progress, label=None):
-    progress("连接 M5")
-    async with file_link(manager, name, progress) as (job, _):
-        if session is None:
+    if session is None:
+        progress("连接 M5")
+        async with file_link(manager, name, progress) as (job, _):
             return await job.list_records(name)
-        progress("读取 M5")
-        folder = await job.verified_folder(name, session)
-    if not label or sha256(folder / "session.txt") != label["sha"]:
+    task = manager.jobs[name]
+    folder = CACHE / name / session
+    expected = task.setdefault("m5_hashes", {}).get(session)
+    if not label or excluded_from_upload(name, session, label["sha"]):
+        raise ValueError("该片段已排除上传")
+    if expected:
+        progress("校验 M5 本地副本")
+        if await asyncio.to_thread(sha256, folder / "frames.bin") != expected:
+            raise ValueError("M5 本地文件校验不符")
+    else:
+        progress("连接 M5")
+        async with file_link(manager, name, progress) as (job, _):
+            progress("读取 M5")
+            folder = await job.verified_folder(name, session)
+    if sha256(folder / "session.txt") != label["sha"]:
         raise ValueError("采集记录已变化，请重新读取")
+    if not expected:
+        task["m5_hashes"][session] = await asyncio.to_thread(sha256, folder / "frames.bin")
+        manager.transfers.save()
     meta = await asyncio.to_thread(metadata, folder)
     if session.endswith(".partial") and (label.get("calibrations") != 1 or
             calibration_stages(meta) != [label.get("calibration_stage")]):
@@ -369,34 +433,14 @@ async def transfer(manager, name, session, progress, label=None):
         if ring_file.exists():
             await asyncio.to_thread(validate_ring, ring_file, meta)
         else:
-            ring = "RR_" + meta["ring_id"]
-            progress("连接 " + ring)
-            await asyncio.sleep(0.35)
-            async with manager.lock(ring):
-                for attempt in range(3):
-                    opts = {"address_type": "random", "use_cached_services": attempt == 0}
-                    device = None
-                    try:
-                        device = await manager.ring_download_device(ring)
-                        async with manager.sem:
-                            async with BleakClient(device, timeout=22, winrt=opts) as candidate:
-                                if candidate.name != ring:
-                                    raise BleakError("戒指编号不符")
-                                await Ring(candidate).save(folder, meta, progress)
-                        break
-                    except (TimeoutError, BleakError, OSError) as exc:
-                        if hasattr(manager, "nearby"):
-                            manager.nearby.pop(ring, None)
-                        if device is not None:
-                            manager.device_cache.pop(device.address.upper(), None)
-                        if attempt == 2 or isinstance(exc, ConnectionError):
-                            raise
-                        if attempt == 1 and hasattr(manager, "ring_addresses"):
-                            for addr in [k for k, v in manager.ring_addresses.items() if v == ring]:
-                                manager.ring_addresses.pop(addr, None)
-                        await asyncio.sleep(0.6)
+            if meta["ring_id"] != task["details"][session].get("ring"):
+                raise ValueError("戒指编号与所选场次不符")
+            progress("等待戒指连接")
+            await download_ring(manager, task, "RR_" + meta["ring_id"], folder, meta, progress)
     progress("打包")
-    await asyncio.to_thread(archive, folder, offline, label)
+    path = await asyncio.to_thread(archive, folder, offline, label)
+    task["archives"][session] = await asyncio.to_thread(sha256, path)
+    manager.transfers.save()
     return await upload(manager, folder, label, progress)
 
 
@@ -405,6 +449,13 @@ async def upload(manager, folder, label, progress):
     progress("上传云盘")
     path = folder.parent / f"{folder.parent.name}_{folder.name}.zip"
     notes, frames, archive_digest = await asyncio.to_thread(archive_hashes, path, folder.name)
+    task = manager.jobs[folder.parent.name]
+    if task["archives"].get(folder.name) != archive_digest:
+        raise ValueError("本机压缩包校验不符")
+    if task.get("m5_hashes", {}).get(folder.name, frames) != frames:
+        raise ValueError("M5 文件已变化，请重新读取")
+    if task["library"] != pinned_id():
+        raise ValueError("云盘资料库已变更，请核对后重新选择")
     if excluded_from_upload(folder.parent.name, folder.name, notes):
         raise ValueError("该片段已排除上传")
     if notes != label["sha"]:

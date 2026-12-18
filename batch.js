@@ -10,6 +10,14 @@ const count = $('#batch-count');
 const all = $('#batch-all');
 const back = $('#batch-back');
 const next = $('#batch-next');
+const stop = $('#batch-stop');
+const repair = $('#batch-repair');
+
+export function progressText(job) {
+  const seconds = job.retry_at ? Math.max(0, Math.ceil(job.retry_at - Date.now()/1000)) : 0;
+  const fixed = job.unpaired?.length ? ' · 已解除本机配对 ' + job.unpaired.join('、') : '';
+  return job.text + (seconds && !job.stopping ? ' · ' + seconds + ' 秒后重试' : '') + fixed;
+}
 
 export function setupBatch({ rows, categories, today, recordTitle, render, syncJobs, api }) {
   let phase = 'idle';
@@ -55,6 +63,9 @@ export function setupBatch({ rows, categories, today, recordTitle, render, syncJ
     all.parentElement.hidden = false;
     next.hidden = false;
     back.hidden = phase === 'devices';
+    repair.parentElement.hidden = phase !== 'review';
+    stop.hidden = phase !== 'sending';
+    stop.disabled = submitting;
     sport.disabled = day.disabled = phase !== 'devices';
   }
 
@@ -118,9 +129,21 @@ export function setupBatch({ rows, categories, today, recordTitle, render, syncJ
   }
 
   function refresh() {
+    if (phase === 'idle') {
+      const active = rows.find(row => row.job?.busy && row.job.group)?.job;
+      if (active) {
+        entries = rows.filter(row => row.job?.group === active.group)
+          .map(row => ({ row, job:row.job, ids:row.job.batch }));
+        sport.replaceChildren(new Option(active.label.sport, active.label.sport));
+        day.value = active.label.day;
+        phase = 'sending';
+        progressView();
+      }
+    }
     if (phase !== 'reading' && phase !== 'sending') return;
+    stop.disabled = submitting || !entries.some(e => e.job?.busy && !e.job.stopping);
     const sending = phase === 'sending';
-    let finished = 0, failed = 0, warnings = 0;
+    let finished = 0, failed = 0, warnings = 0, verified = 0, total = 0;
     for (const entry of entries) {
       const current = entry.row.job;
       if (entry.job && current?.id === entry.job.id) entry.job = current;
@@ -129,8 +152,10 @@ export function setupBatch({ rows, categories, today, recordTitle, render, syncJ
       const error = entry.error || job?.error;
       const n = job?.batch?.length || 0;
       const done = job?.batch?.filter(id => job.details[id].receipt).length || 0;
+      verified += done;
+      total += n || entry.ids?.length || 0;
       if (job?.busy) {
-        status.textContent = (n > 1 ? (job.batch.indexOf(job.session) + 1) + '/' + n + ' · ' : '') + job.text;
+        status.textContent = (n > 1 ? '已上传 ' + done + '/' + n + ' · ' : '') + progressText(job);
         continue;
       }
       finished++;
@@ -153,13 +178,14 @@ export function setupBatch({ rows, categories, today, recordTitle, render, syncJ
         status.textContent = error || (sending ? '已上传' : '已读取');
       }
     }
-    const tally = finished + '/' + entries.length + ' 台';
+    const tally = sending ? '已上传 ' + verified + '/' + total + ' 条' : finished + '/' + entries.length + ' 台';
     count.textContent = tally;
     trigger.textContent = (sending ? '传输 ' : '读取 ') + tally;
     if (submitting || finished !== entries.length) return;
     trigger.textContent = '批量传输';
     if (!sending) return review();
     phase = 'done';
+    stop.hidden = true;
     count.textContent = '完成 ' + (finished - failed) + ' 台' + (failed ? ' · 异常 ' + failed + ' 台' : '') +
       (warnings ? ' · 清理待确认 ' + warnings + ' 台' : '');
     next.hidden = next.disabled = false;
@@ -193,32 +219,55 @@ export function setupBatch({ rows, categories, today, recordTitle, render, syncJ
       row.starting = true;
       render(row);
     }
-    await runBoundedPool(entries, 4, async entry => {
-      if (entry.error) return;
+    function finish(entry, job, error) {
       const { row } = entry;
+      if (job) entry.job = row.job = job;
+      if (error) entry.error = error;
+      row.starting = false;
+      row.busy = '';
+      render(row);
+    }
+    if (sending) {
       try {
-        const payload = sending ? {action:'batch', listing_id:entry.listing, session:entry.ids,
-                                   sport:sport.value, day:day.value} : {action:'list'};
-        const { job } = await api('transfer', {board:row.board, ...payload});
-        entry.job = row.job = job;
-        if (sending) {
-          row.state = null;
-          row.note = row.error = '';
+        if (entries.some(e => e.error)) throw new Error('有设备忙碌，本批未提交，请重新读取');
+        const selections = entries.map(e => ({board:e.row.board, listing_id:e.listing, session:e.ids}));
+        const { jobs } = await api('transfer-batch', {selections, sport:sport.value, day:day.value,
+          repair:repair.checked});
+        for (const entry of entries) {
+          entry.row.state = null;
+          entry.row.note = entry.row.error = '';
+          finish(entry, jobs['Capsule-' + entry.row.board]);
         }
       } catch (err) {
-        entry.error = err.message;
-      } finally {
-        row.starting = false;
-        row.busy = '';
-        render(row);
-        refresh();
+        for (const entry of entries) finish(entry, null, err.message);
+        syncJobs();
       }
-    });
+    } else {
+      await runBoundedPool(entries, 4, async entry => {
+        if (entry.error) return;
+        try {
+          const { job } = await api('transfer', { board:entry.row.board, action:'list' });
+          finish(entry, job);
+        } catch (err) {
+          finish(entry, null, err.message);
+        }
+        refresh();
+      });
+    }
     submitting = false;
     refresh();
     if (entries.some(e => e.job?.busy)) syncJobs();
   }
 
+  stop.onclick = async () => {
+    if (!confirm('停止本批未完成的自动传输？已下载部分会保留，正在上传的文件会完成校验。')) return;
+    stop.disabled = true;
+    const results = await Promise.allSettled(entries.filter(e => e.job?.busy && !e.job.stopping).map(e =>
+      api('transfer', {board:e.row.board, action:'stop', job_id:e.job.id})));
+    const failed = results.find(r => r.status === 'rejected');
+    if (failed) count.textContent = failed.reason.message;
+    syncJobs();
+  };
   trigger.onclick = () => {
     if (phase === 'idle') choose();
     dialog.showModal();

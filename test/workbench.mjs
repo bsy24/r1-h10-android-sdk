@@ -50,6 +50,17 @@ try {
       ]});
       return reply({deleted:body.sessions});
     }
+    if (path === '/api/transfer-batch') {
+      assert.equal(body.repair, true);
+      assert.equal(body.selections.length,2);
+      for (const selection of body.selections) {
+        const name = 'Capsule-'+selection.board;
+        batchRequests.push({...selection, action:'batch', sport:body.sport, day:body.day});
+        jobs[name] = {...jobs[name],id:'run-'+selection.board,action:'batch',busy:true,group:'test',
+          session:selection.session[0],batch:selection.session,text:'M5 25%',label:{sport:body.sport,day:body.day}};
+      }
+      return reply({jobs});
+    }
     if (path === '/api/transfer' && batching) {
       batchRequests.push(body);
       if (body.action === 'list') {
@@ -59,9 +70,6 @@ try {
         if (body.board === first[2]) delete details.S00112233;
         jobs[name] = {id:'list-'+body.board,action:'list',busy:false,sessions:Object.keys(details),details};
         if (!first.includes(body.board)) jobs[name].error = '未发现设备';
-      } else {
-        jobs[name] = {...jobs[name],id:'run-'+body.board,action:'batch',busy:true,
-          session:body.session[0],batch:body.session,text:'M5 25%',label:{sport:body.sport,day:body.day}};
       }
       return reply({job:jobs[name]});
     }
@@ -237,6 +245,14 @@ try {
   await page.locator('#batch-items').getByText('M5 25%').first().waitFor();
   await page.click('#batch-dialog .dismiss');
   assert.equal(batchRequests.length,6);
+  jobs['Capsule-'+first[1]].text = '等待重试 · 第 1 次 · 未发现戒指';
+  jobs['Capsule-'+first[1]].retry_at = Date.now()/1000 + 60;
+  await page.reload();
+  await page.getByText('传输 已上传 0/2 条').waitFor();
+  await page.click('#batch');
+  await page.locator('#batch-items').getByText(/秒后重试/).waitFor();
+  assert.ok(await page.isEnabled('#batch-stop'));
+  await page.click('#batch-dialog .dismiss');
   for (const [n,board] of first.slice(0,2).entries()) {
     const sent = batchRequests.find(x=>x.board===board && x.action==='batch');
     assert.deepEqual(sent,{board,action:'batch',listing_id:'list-'+board,sport:'射箭',

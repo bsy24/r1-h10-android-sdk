@@ -73,7 +73,8 @@
         <label for="day">采集日期</label>
         <input type="date" id="day" max="9999-12-31" required>
       </div>
-      <footer><button id="card">清理 SD 卡</button><button id="list">重新读取</button><button class="primary" id="send">上传至清华云盘</button></footer>
+      <label class="repair-option"><input type="checkbox" id="repair" checked>确认蓝牙共享冲突时，自动解除本机与该戒指的 Windows 配对</label>
+      <footer><button id="card">清理 SD 卡</button><button id="list">重新读取</button><button id="stop-transfer" hidden>停止重试</button><button class="primary" id="send">上传至清华云盘</button></footer>
     </section>
     <p role="status" id="feedback"></p>
   </dialog>
@@ -99,7 +100,9 @@
       <output id="batch-count"></output>
     </div>
     <div id="batch-items"></div>
+    <label class="repair-option" hidden><input type="checkbox" id="batch-repair" checked>确认蓝牙共享冲突时，自动解除本机与对应戒指的 Windows 配对</label>
     <footer>
+      <button id="batch-stop" hidden>停止重试</button>
       <button id="batch-back" hidden>重选设备</button>
       <button class="primary" id="batch-next">读取记录</button>
     </footer>

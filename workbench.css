@@ -122,6 +122,13 @@ td button[data-op=files] { max-width: 120px; overflow: hidden }
 .batch-item > span { text-align: right; overflow-wrap: anywhere; max-width: 70%; white-space: pre-line }
 .batch-item > strong { font-weight: 500 }
 #batch-dialog footer { margin-top: 16px }
+#files .repair-option, #batch-dialog .repair-option {
+  display: flex; align-items: center; gap: 8px; margin: 12px 0 0; line-height: 1.5;
+  font-size: 13px; color: var(--muted); cursor: pointer;
+}
+#files .repair-option input { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--blue) }
+#files .repair-option[hidden], #batch-dialog .repair-option[hidden] { display: none }
+#batch-stop, #stop-transfer { color: #a22d2d }
 @media (max-width: 600px) {
   main > header { display: grid; grid-template-columns: auto 1fr auto auto; gap: 6px }
   #batch { max-width: 30vw; overflow: hidden }
